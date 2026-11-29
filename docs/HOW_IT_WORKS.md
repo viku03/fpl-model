@@ -10,26 +10,26 @@ The question is: *which 15 players, captain and chips score the most points over
 
 That splits into two separate problems:
 
-1. **Prediction**: how many points will each player score in each upcoming match? This is a machine-learning problem, handled by `model.py`.
-2. **Decision**: given those predictions and the FPL rules (budget, 3 per club, free transfers, chips), which moves give the most total points? This is an optimisation problem, handled by `planner.py`.
+1. **Prediction**: how many points will each player score in each upcoming match? This is a machine-learning problem, handled by `fpl/model.py`.
+2. **Decision**: given those predictions and the FPL rules (budget, 3 per club, free transfers, chips), which moves give the most total points? This is an optimisation problem, handled by `fpl/planner.py`.
 
 They're kept separate so each can be improved and tested on its own. The model never needs to know FPL rules, and the planner never needs to know any football.
 
 ```
                   ┌────────────────── DATA ──────────────────┐
-FPL API ──────────► refresh_data.sh ─► data/boot.json  (players, prices, injuries, deadlines, chips)
+Game data ────────► scripts/refresh_data.sh ─► data/boot.json  (players, prices, injuries, deadlines, chips)
                   │                  ├► data/fix.json   (all fixtures)
                   │                  └► data/es/*.json  (every player's match-by-match history)
-ESPN ─────────────► fetch_cups.py ───► data/cups.csv    (European + cup matches)
-football-data.uk ─► odds.py ─────────► data/odds_goals.csv (bookmaker expected goals per match)
-vaastav GitHub ───► (one-off) ───────► data/gw_*.csv, data/raw_*.csv (past seasons)
+Cup fixtures ─────► fpl/cups.py ───► data/cups.csv    (European + cup matches)
+Bookmaker odds ───► fpl/odds.py ─────────► data/odds_goals.csv (bookmaker expected goals per match)
+Past seasons ─────► (one-off) ───────► data/gw_*.csv, data/raw_*.csv (past seasons)
                   └──────────────────────────────────────────┘
                                    │
                                    ▼
-                     model.py  ──► predictions.csv          (points per player per GW)
+                     fpl/model.py ─► predictions.csv          (points per player per GW)
                                └─► predictions_detail.csv   (stats used to explain picks)
                                    │
-FPL API (your team) ► state.py ─► squad.json                (your 15, bank, free transfers, chips)
+Your FPL team ────► state.py ─► squad.json                (your 15, bank, free transfers, chips)
                                    │
                     config.json ───┤                        (your rules: no LIV, ≥1 MUN, …)
                                    ▼
@@ -44,62 +44,38 @@ FPL API (your team) ► state.py ─► squad.json                (your 15, bank
 
 | Step | Command | Time | What happens |
 |---|---|---|---|
-| 1 | `refresh_data.sh` | ~30 s | Downloads the latest FPL data: prices, injury flags, fixtures and every player's match history |
-| 2 | `fetch_cups.py` | ~10 s | Updates the European and cup fixtures (past days are cached, so only recent and upcoming days are fetched) |
-| 3 | `odds.py` | ~10 s | Downloads bookmaker odds and turns them into expected goals for each team in each match |
+| 1 | `scripts/refresh_data.sh` | ~30 s | Downloads the latest FPL data: prices, injury flags, fixtures and every player's match history |
+| 2 | `fpl/cups.py` | ~10 s | Updates the European and cup fixtures (past days are cached, so only recent and upcoming days are fetched) |
+| 3 | `fpl/odds.py` | ~10 s | Downloads bookmaker odds and turns them into expected goals for each team in each match |
 | 4 | `model.py 6` | ~70 s | Builds features, re-runs the validation, trains the final model and predicts the next 6 gameweeks |
 | 5 | `state.py <id>` | ~2 s | Pulls your squad, selling prices, bank, free transfers and chips used from FPL (skipped with `--manual`) |
-| 6 | `planner.py` | ~40 s | Solves for the best transfers, captain, bench and chips over 6 weeks and writes the report |
+| 6 | `fpl/planner.py` | ~40 s | Solves for the best transfers, captain, bench and chips over 6 weeks and writes the report |
 
 If step 2 or 3 fails (site down), the run carries on with the last saved file. If step 1 fails it stops, because everything depends on fresh FPL data.
 
 ---
 
-## 3. The data and where it comes from
+## 3. The data
 
-All sources are free and public. Nothing needs a login or an API key.
+All of it is free and public, and nothing needs a login or an API key. Where it's downloaded from is set in a local `sources.json`, which isn't part of the repo.
 
-### FPL API (`fantasy.premierleague.com/api/…`)
-The same endpoints the official app uses. No login is needed for these:
-
-| Endpoint | Gives | Used by |
-|---|---|---|
-| `bootstrap-static/` | Every player (price, position, team, injury `status`, `chance_of_playing_next_round`, `news`), every gameweek (deadlines), chip rules | everything |
-| `fixtures/` | Every match: teams, kickoff, finished or not, FPL difficulty | model, planner |
-| `element-summary/<id>/` | One player's match-by-match stats this season: minutes, goals, xG, xA, bonus, BPS, defensive contributions, price | model |
-| `entry/<id>/history/` | Your points per week, transfers made, chips used | state |
-| `entry/<id>/event/<gw>/picks/` | Your 15 players for a gameweek and your bank | state |
-| `entry/<id>/transfers/` | Every transfer with the price paid | state (selling prices) |
-
-`refresh_data.sh` fetches the element-summary for all ~670 players, 16 at a time in parallel.
-
-### Past seasons: vaastav/Fantasy-Premier-League (GitHub)
-A well-known open dataset that archives the FPL API every week. It's used for:
-- `gw_<season>.csv`: one row per player per match for 2022-23 to 2025-26. This is the training data. (2022-23 only has xG from GW16; earlier games are treated as unknown, not 0.)
-- `raw_<season>.csv`: season totals per player, used for "last season" features.
-
-These are downloaded once. They don't change.
-
-### ESPN (`site.api.espn.com`)
-ESPN's public scoreboard feed, which their website uses. It only accepts one day per request, so `fetch_cups.py` loops over every day since July 2023 for 5 competitions (Champions League, Europa League, Conference League, FA Cup, League Cup). Days older than a week are cached in `data/cups/` and never fetched again.
-
-### football-data.co.uk
-A free site that publishes bookmaker odds as CSV files specifically for people to analyse. We use the **market average** odds (the average across many bookmakers, which is more reliable than any single one) for home/draw/away and over/under 2.5 goals.
-
----
+- **Live game data:** every player (price, position, team, injury status, chance of playing, news), every gameweek (deadlines), the chip rules, all fixtures, and each player's match-by-match stats this season. Also your own squad, transfers and chips, and your mini-league's rivals.
+- **Past seasons:** one row per player per match for 2022-23 to 2025-26 (the training data), plus season totals for the "last season" features. Downloaded once.
+- **European and cup fixtures:** Champions League, Europa League, Conference League, FA Cup and League Cup, fetched one day at a time and cached.
+- **Bookmaker odds:** market-average home/draw/away and over/under 2.5 odds for every Premier League match, plus the upcoming gameweek.
 
 ## 4. File by file
 
-### `refresh_data.sh`
-A shell script that downloads `bootstrap-static` and `fixtures`, then every player's `element-summary`, in parallel with `xargs -P 16`. It overwrites last week's files.
+### `scripts/refresh_data.sh`
+Downloads the live game data and every player's match history (16 at a time) into `data/`.
 
-### `fetch_cups.py`
+### `fpl/cups.py`
 - `fetch(league, day)`: downloads one day's matches for one competition, with 3 retries. It skips the download if the day is more than a week old and already cached.
 - The rest loops over all (competition, day) pairs with 16 threads, then flattens the results into `data/cups.csv` with columns `date, league, team, status`.
 
 **Why:** a European game midweek means tired legs and rotation at the weekend. The Premier League data alone can't see it.
 
-### `odds.py`
+### `fpl/odds.py`
 - `goal_rates(p_home, p_away, p_over)`: finds the home and away goal rates (λ) that reproduce the bookmakers' probabilities. It assumes each team's goals follow a **Poisson distribution**, the standard model for football scores. Then it searches (with `scipy.optimize.minimize`) for the two λ values whose implied home-win, away-win and over-2.5 chances best match the odds.
 - `main()`: downloads each season's CSV and the upcoming fixtures, removes the bookmaker margin (odds add up to about 105%, so the probabilities are scaled to 100%), runs `goal_rates` for every match and saves `data/odds_goals.csv`.
 
@@ -107,7 +83,7 @@ A shell script that downloads `bootstrap-static` and `fixtures`, then every play
 
 Example: Man City vs Brighton came out at 2.19 – 1.26.
 
-### `model.py`: the prediction model
+### `fpl/model.py`: the prediction model
 This is the biggest file. Main parts, in the order they run:
 
 **Loading**
@@ -144,12 +120,12 @@ That's around 90 features in total.
 - `predictions.csv`: one row per player, one column per gameweek. Double gameweeks are summed and blank gameweeks are 0.
 - `predictions_detail.csv`: the stats for each fixture, which the report quotes.
 
-### `rivals.py`: your mini-league
+### `fpl/rivals.py`: your mini-league
 - Reads your league's standings and every rival's latest squad and captain, giving each player a "share of rivals who own / captain him".
 - `risk_settings(gap, weeks_left)` turns the gap to first and the weeks left into a cap on differentials and a risk level: points a week to make up = gap / weeks left; cap ≈ that + 0.5 (1-6), risk = that / 6 (max 1). Leading gives 1 differential and a negative risk, which favours players your rivals own.
 - The planner adds `risk × 10 × P(10+) × (1 − 2 × ownership)` per starter (and per captain with captaincy share) and caps starters owned by 0-1 rivals. Expected points are unchanged, because owning a player helps you by his expected points whoever else owns him; ownership only changes the swing.
 
-### `state.py`: your current squad
+### `fpl/state.py`: your current squad
 - `main(entry_id)` fetches your history, picks and transfers, then:
   - **Free transfers**: replays the season. You start with 1 in GW2, get +1 each week (max 5), use them on transfers, and keep them when you play a wildcard or free hit.
   - **Squad**: your last gameweek's picks. If that week was a free hit, it uses the week before, because free hit squads revert.
@@ -170,7 +146,7 @@ That's around 90 features in total.
 | `chip_reserve_points` | Extra points a chip must earn to be used now rather than saved. This only applies while the chip's window lasts beyond the plan, so it drops to 0 as GW19 approaches |
 | `players_per_position` | Candidate pool size (the top 25 per position plus your squad), which keeps the solver fast |
 
-### `planner.py`: the decision maker
+### `fpl/planner.py`: the decision maker
 This is a **mixed-integer linear program** (MILP), solved with the free CBC solver through `pulp`. The idea: describe every decision as a yes/no variable, write the FPL rules as equations those variables must satisfy, and ask the solver for the combination with the most points. Unlike trying options one by one, it's guaranteed to find the best plan under the rules.
 
 **Decision variables** (for every candidate player and every gameweek in the plan):
@@ -195,9 +171,6 @@ This is a **mixed-integer linear program** (MILP), solved with the free CBC solv
 ```
 
 **Report:** `why(i, g)` builds the stats line for each player (fixture, clean sheet chance or xGI, team expected goals, recent points, minutes and starts, European flag). The report has the deadline in Dublin time at the top, then each week's chip, transfers with their stats and points gained, team table, bench order and captain reasoning.
-
-### `optimise.py`
-The original one-off wildcard picker. It ignores your current squad. It's kept for reference, and the planner replaces it.
 
 ---
 
@@ -238,7 +211,7 @@ So it picks players who score about 0.5–0.6 points more per player per week th
 
 ## 6. Tests
 
-`tests/test_core.py` (run `.venv/bin/python -m pytest -q tests`) checks free-transfer counting (including the wildcard rule and late joiners), selling prices, the odds → goals conversion, that rolling features never use the match being predicted, injury return dates, and that club names match between FPL, the bookmakers and ESPN in every season. The planner also checks its own plan against every rule on each run and stops if anything is off.
+`tests/test_core.py` (run `.venv/bin/python -m pytest -q tests`) checks free-transfer counting (including the wildcard rule and late joiners), selling prices, the odds → goals conversion, that rolling features never use the match being predicted, injury return dates, and that club names match between the game data, the odds and the cup fixtures in every season. The planner also checks its own plan against every rule on each run and stops if anything is off.
 
 ## 7. Things that were tried and left out
 Each was tested with walk-forward validation and dropped because it didn't clearly help on both seasons:
@@ -260,6 +233,6 @@ Each was tested with walk-forward validation and dropped because it didn't clear
 - Predictions ~15-20% too low (fixed with calibration)
 - This season's games weighted 3x without testing (made predictions worse)
 - Last season's numbers divided by starts, so subs looked like superstars (now per 90)
-- ESPN throttling left 1,040 days of European fixtures missing
+- Throttling by the fixtures feed left 1,040 days of European fixtures missing
 - Free transfers wrong in wildcard weeks and for late joiners
 - Missing odds estimated with a model that barely told City from an average side

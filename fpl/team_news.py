@@ -1,14 +1,9 @@
-"""Team news for the report: has each club's news come out this week, and each planned
-player's injury status. Source: FPL's own injury flags and their update times (FPL updates
-them after press conferences).
-"""
+"""Team news for the report, from FPL's injury flags and their update times."""
 from datetime import timedelta
 
 import pandas as pd
 
 def club_status(boot, fixtures, gw):
-    """Per club: next kickoff, when FPL last updated any of its players' news, and whether that
-    was after its previous match (i.e. this week's news is in)."""
     teams = {t["id"]: t for t in boot["teams"]}
     out = {}
     for tid, t in teams.items():
@@ -26,7 +21,6 @@ def club_status(boot, fixtures, gw):
 
 
 def player_line(e, club, clubs):
-    """One status line for a planned player."""
     name = e["web_name"]
     chance = e["chance_of_playing_next_round"]
     news = e["news"]
@@ -42,8 +36,7 @@ def player_line(e, club, clubs):
 
 
 def expected_time(kickoff):
-    """When a club's news usually reaches FPL: managers speak the day before a Friday or Saturday
-    match and two days before a Sunday or Monday one, and FPL updates the flags by about 17:00."""
+    # managers speak 1-2 days before a match; FPL updates flags by ~17:00
     if kickoff is None:
         return None
     k = kickoff.tz_convert("Europe/Dublin")
@@ -52,8 +45,6 @@ def expected_time(kickoff):
 
 
 def news_state(c, deadline, now):
-    """(symbol, text) for a club: news in, no changes reported, or still waiting (and whether that
-    lands before the deadline)."""
     if c["updated"]:
         return "✅", "news in"
     exp = expected_time(c["kickoff"])

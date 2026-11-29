@@ -1,25 +1,17 @@
-"""Plan transfers, captains and chips over the next few gameweeks for the squad in squad.json.
-
-Usage: python planner.py
-
-Reads predictions.csv (from model.py), squad.json (from state.py or edited by hand),
-config.json (your rules) and data/boot.json (prices, chip windows), solves with solver.py
-and writes reports/plan-GW<n>-<date>.md with the stats behind every decision.
-Chips run per half of the season (GW1-19 and GW20-38); unused ones are lost at GW19.
-"""
+"""Plan transfers, captain and chips for the squad in squad.json and write the weekly report."""
 import json
 import os
 
 import pandas as pd
 
-import team_news
-from settings import load_config
-from solver import CHIPS, chip_windows, check_week, solve
+from fpl import team_news
+from fpl.settings import load_config
+from fpl.solver import CHIPS, chip_windows, check_week, solve
 
 cfg = load_config()
 state = json.load(open("squad.json"))
 boot = json.load(open("data/boot.json"))
-pred = pd.read_csv("predictions.csv", index_col=0)
+pred = pd.read_csv("data/predictions.csv", index_col=0)
 
 team = {t["id"]: t["short_name"] for t in boot["teams"]}
 els = {e["id"]: e for e in boot["elements"]}
@@ -36,8 +28,9 @@ active = {u["name"] for u in state["chips_used"] if u["gw"] == g0}
 # config "keep": names of players never to sell (e.g. ["Raya"])
 by_name = {els[i]["web_name"]: i for i in owned}
 cfg["keep"] = [by_name[n] for n in cfg.get("keep", []) if n in by_name]
+cfg["sell"] = [by_name[n] for n in cfg.get("sell", []) if n in by_name]  # config "sell": e.g. ["Lammens"]
 # mini-league differentials (rivals.py): automatic from the gap and weeks left unless overridden
-haul = pd.read_csv("predictions_haul.csv", index_col=0) if os.path.exists("predictions_haul.csv") else None
+haul = pd.read_csv("data/predictions_haul.csv", index_col=0) if os.path.exists("data/predictions_haul.csv") else None
 rivals = None
 dcfg = cfg.get("differentials", {})
 if os.path.exists("data/rivals.json") and dcfg.get("auto", True) is not False:
@@ -62,13 +55,12 @@ pts = lambda i, g: float(pred.at[i, f"gw{g}"]) if i in pred.index else 0.0
 horizon_pts = lambda i: sum(pts(i, g) for g in GWS)
 name = lambda i: els[i]["web_name"]
 try:
-    detail = pd.read_csv("predictions_detail.csv").groupby(["element", "GW"]).first()
+    detail = pd.read_csv("data/predictions_detail.csv").groupby(["element", "GW"]).first()
 except FileNotFoundError:
     detail = None
 
 
 def why(i, g):
-    """Short stats line backing up a pick: fixture, odds, recent form."""
     label = f"{name(i)} ({club[i]}, £{buy[i]}m)"
     if detail is None or (i, g) not in detail.index:
         return f"{label}: {pts(i, g):.1f} pts predicted"
@@ -96,7 +88,7 @@ lines = [f"# ⏰ GW{g0} DEADLINE: {dublin[g0]:%A %d %B, %H:%M} (Dublin / UK time
          f"chips left this half: {', '.join(chips_left) or 'none'}.",
          "", "Only act on the first gameweek. Run it again after each gameweek, since everything later will change.", ""]
 
-# team news: is each club's news in yet, and the status of every player this week's plan uses
+# team news
 fixtures = json.load(open("data/fix.json"))
 clubs = team_news.club_status(boot, fixtures, g0)
 now = pd.Timestamp.now(tz="Europe/Dublin")
@@ -198,7 +190,8 @@ lines += [f"**Total predicted over GW{GWS[0]}-{GWS[-1]}: {total:.1f}**", "",
           "Chips not used in this plan are being saved: the planner only uses one early when it beats the "
           "`chip_reserve_points` in config.json, and that bar drops to 0 as GW19 gets close."]
 report = "\n".join(lines)
-out = f"reports/plan-GW{g0}-{pd.Timestamp.now():%Y-%m-%d}.md"
+# tests set FPL_REPORT_DIR so they never overwrite your report
+out = os.path.join(os.environ.get("FPL_REPORT_DIR", "reports"), f"plan-GW{g0}-{pd.Timestamp.now():%Y-%m-%d}.md")
 open(out, "w").write(report)
 print(report)
 print(f"\nSaved {out}")

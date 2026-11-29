@@ -1,28 +1,19 @@
-"""Experiment harness: build the full feature table once (cached), then score model ideas
-with walk-forward validation on the last two finished seasons.
-
-    from experiments.harness import load, evaluate
-    d, feats = load()
-    evaluate(d, feats, make_model)          # make_model(train_df, feats) -> object with .predict(df)
-"""
+"""Build the feature table once (cached) and score model ideas with walk-forward validation."""
 import os
 import pickle
-import sys
 
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
-sys.argv = sys.argv[:1] + ["6", "--no-validate"]
-import model as M  # noqa: E402
+from fpl import model as M  # noqa: E402
 
 CACHE = "data/features.pkl"
 TEST_SEASONS = ("2024-25", "2025-26")
 
 
 def extra_features(d):
-    """Candidate features that are cheap to compute on top of model.add_features."""
     extra = []
     # longer window
     d, f = M.rolling_features(d, ["season", "element"], ["total_points", "minutes", "expected_goal_involvements", "bps"], (10,))
@@ -57,8 +48,6 @@ def load(rebuild=False):
 
 
 def best_xi_points(te):
-    """Each week, the actual points of the best formation-valid XI by prediction (no budget),
-    captain doubled. The closest offline stand-in for 'points per week'."""
     weeks = []
     for _, w in te.groupby(["season", "GW"]):
         w = w.groupby("element").agg(pred=("pred", "sum"), pts=("total_points", "sum"), pos=("pos", "first"))

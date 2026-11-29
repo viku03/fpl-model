@@ -1,9 +1,4 @@
-"""Download non-Premier League matches (Champions League, Europa, Conference, FA Cup, League Cup)
-for English clubs from ESPN into data/cups.csv. Used for fixture congestion features.
-
-Past days are cached in data/cups/ and never refetched; only the last week and the next
-6 weeks are refreshed on each run.
-"""
+"""European and domestic cup fixtures for English clubs (cached by day)."""
 import datetime as dt
 import json
 import time
@@ -13,7 +8,11 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 
-LEAGUES = ["uefa.champions", "uefa.europa", "uefa.europa.conf", "eng.fa", "eng.league_cup"]
+from fpl.sources import sources
+
+SRC = sources()
+LEAGUES = list(SRC["cup_competitions"])
+
 START = dt.date(2022, 7, 1)
 CACHE = "data/cups"
 os.makedirs(CACHE, exist_ok=True)
@@ -25,7 +24,7 @@ def fetch(league, day):
     fresh = day < today - dt.timedelta(days=7)
     if fresh and os.path.exists(path):
         return path
-    url = f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard?dates={day:%Y%m%d}"
+    url = SRC["cups_url"].format(competition=league, day=f"{day:%Y%m%d}")
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     for attempt in range(5):
         try:
@@ -33,7 +32,7 @@ def fetch(league, day):
             json.dump(data.get("events", []), open(path, "w"))
             return path
         except Exception:
-            time.sleep(2 ** attempt)  # ESPN throttles bursts; back off and retry
+            time.sleep(2 ** attempt)  # the feed throttles bursts; back off and retry
     return None
 
 
@@ -50,7 +49,7 @@ for (league, _), path in zip(jobs, paths, strict=False):
     for ev in json.load(open(path)):
         comp = ev["competitions"][0]
         for c in comp["competitors"]:
-            rows.append(dict(date=ev["date"], league=league, team=c["team"]["displayName"],
+            rows.append(dict(date=ev["date"], comp=SRC["cup_competitions"][league], team=c["team"]["displayName"],
                              status=ev["status"]["type"]["name"]))
 df = pd.DataFrame(rows).drop_duplicates()
 df.to_csv("data/cups.csv", index=False)

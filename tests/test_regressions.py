@@ -9,11 +9,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-sys.argv = sys.argv[:1] + ["6", "--no-validate"]
-import model as M  # noqa: E402
-import team_news  # noqa: E402
-from solver import solve  # noqa: E402
-from state import purchase_from_history, real_squad_gw  # noqa: E402
+from fpl import model as M  # noqa: E402
+from fpl import team_news  # noqa: E402
+from fpl.solver import solve  # noqa: E402
+from fpl.state import purchase_from_history, real_squad_gw  # noqa: E402
 from tests.test_solver import CFG, league, squad  # noqa: E402
 
 
@@ -186,7 +185,17 @@ def test_team_news_times():
 def test_planner_runs_end_to_end():
     """Bug: a variable in the report loop shadowed a function and crashed the report.
     Runs the real planner on the current data and checks the report comes out."""
-    r = subprocess.run([sys.executable, "planner.py"], capture_output=True, text=True, timeout=600)
+    import os
+    import tempfile
+    reports = sorted(os.listdir("reports"))
+    stamps = {f: os.path.getmtime(os.path.join("reports", f)) for f in reports}
+    with tempfile.TemporaryDirectory() as tmp:
+        r = subprocess.run([sys.executable, "-m", "fpl.planner"], capture_output=True, text=True, timeout=600,
+                           env=dict(os.environ, FPL_REPORT_DIR=tmp))
+        assert os.listdir(tmp), "the test run's report should go to the temporary folder"
+    # Bug: this test used to overwrite your real report in reports/ (the GW12 plan, 27 Nov)
+    assert sorted(os.listdir("reports")) == reports
+    assert all(os.path.getmtime(os.path.join("reports", f)) == stamps[f] for f in reports)
     assert r.returncode == 0, r.stderr[-2000:]
     assert "DEADLINE" in r.stdout and "Team news check" in r.stdout
     # Bug: "free transfers 4" read as 4 transfers being made when only 3 were; the line must say
@@ -195,3 +204,72 @@ def test_planner_runs_end_to_end():
     for made, used, avail, saved in re.findall(
             r"\*\*(\d+) transfer\(s\)\*\* · free transfers: using (\d+) of (\d+), saving (\d+)", r.stdout):
         assert int(used) + int(saved) == int(avail) and int(used) <= int(made)
+
+
+def test_differential_cap_never_benches_a_better_owned_player():
+    """Bug: the differential cap applied to the starting XI, so with 4 differentials already
+    starting, Vuskovic (owned by 1 rival, 4.5 pts) was benched for Gabriel (4.2 pts)."""
+    players, pred = league()
+    owned = {i: 5.0 for i in squad(players)}
+    defs = [i for i in owned if players.pos[i] == 2]
+    pred.loc[defs] = 4.2
+    better = defs[0]
+    pred.loc[better] = 4.5
+    others = [i for i in owned if i != better][:4]
+    ownership = {i: 1.0 for i in owned}
+    for i in others + [better]:
+        ownership[i] = 0.0  # 5 differentials owned, cap of 4
+    rivals = dict(ownership=ownership, captaincy={}, risk=0.6, max_differentials=4, owned_by_at_most=1 / 7)
+    haul = pred * 0 + 0.05
+    plan = solve(pred, players, owned, 0.0, 1, {}, CFG, haul=haul, rivals=rivals)
+    assert better in plan.weeks[0].xi
+
+
+def test_popular_players_are_not_benched_for_swing():
+    """Bug: the swing bonus penalised starting players rivals own, so Rogers (4.5, owned by all
+    rivals) was benched for Anderson (3.4, owned by none)."""
+    players, pred = league()
+    owned = {i: 5.0 for i in squad(players)}
+    mids = [i for i in owned if players.pos[i] == 3]
+    popular, differential = mids[0], mids[1]
+    pred.loc[mids] = 1.0
+    pred.loc[popular], pred.loc[differential] = 4.5, 3.4
+    ownership = {i: 0.5 for i in owned}
+    ownership[popular], ownership[differential] = 1.0, 0.0
+    haul = pred * 0 + 0.02
+    haul.loc[popular] = 0.15
+    rivals = dict(ownership=ownership, captaincy={popular: 1.0}, risk=1.0, max_differentials=4, owned_by_at_most=1 / 7)
+    plan = solve(pred, players, owned, 0.0, 0, {}, CFG, haul=haul, rivals=rivals)
+    assert popular in plan.weeks[0].xi
+
+
+def test_big_score_chance_scaled_by_chance_of_playing():
+    """Bug: Bruno at 75% (illness) kept his full 21.5% chance of 10+ in the differential bonus."""
+    haul = pd.DataFrame({"gw12": [0.2, 0.2, 0.2], "gw13": [0.1, 0.1, 0.1]}, index=[1, 2, 3])
+    points = pd.DataFrame({"gw12": [4.0, 4.0, 0.0], "gw13": [4.0, 4.0, 4.0]}, index=[1, 2, 3])
+    chance = pd.Series({1: 75, 2: None, 3: 0})
+    out = M.haul_availability(haul, points, chance)
+    assert out.at[1, "gw12"] == pytest.approx(0.15) and out.at[2, "gw12"] == pytest.approx(0.2)
+    assert out.at[3, "gw12"] == 0 and out.at[1, "gw13"] == pytest.approx(0.1)
+
+
+def test_rival_bench_players_not_counted_as_owned():
+    """Bug: 28 of 105 rival picks were on their benches but counted as owned."""
+    from fpl.rivals import ownership_from_picks
+    rival_a = [{"element": 1, "multiplier": 2, "is_captain": True}, {"element": 2, "multiplier": 0, "is_captain": False}]
+    rival_b = [{"element": 2, "multiplier": 1, "is_captain": False}]  # bench boost: bench players count
+    own, cap = ownership_from_picks([rival_a, rival_b])
+    assert own == {1: 1, 2: 1} and cap == {1: 1}
+
+
+def test_free_hit_squad_respects_differential_cap():
+    """Bug: the differential cap only applied to the real squad, so a free hit could hold any number."""
+    players, pred = league()
+    owned = {i: 5.0 for i in squad(players)}
+    ownership = {i: 1.0 for i in owned}  # rivals own your squad; everyone else is a differential
+    pred.loc[[i for i in players.index if i not in owned]] = 6.0
+    rivals = dict(ownership=ownership, captaincy={}, risk=0.5, max_differentials=2, owned_by_at_most=1 / 7)
+    plan = solve(pred, players, owned, 0.0, 1, {"freehit": [(1, 19)]}, CFG, active=("freehit",),
+                 haul=pred * 0 + 0.05, rivals=rivals)
+    w = plan.weeks[0]
+    assert w.chip == "freehit" and sum(ownership.get(i, 0) <= 1 / 7 for i in w.playing) <= 2

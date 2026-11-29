@@ -1,29 +1,21 @@
-"""Build squad.json (your current squad, bank, free transfers, chips left) from your FPL team ID.
+"""Build squad.json from your FPL team ID.
 
-Usage: python state.py <fpl_team_id>
-
-Your team ID is the number in the URL of your Points page:
-fantasy.premierleague.com/entry/<ID>/event/<GW>
-
-FPL only makes picks public after a deadline, so transfers you have made for the
-upcoming gameweek don't show until it starts. In that case edit squad.json by hand.
-"""
+Usage: python -m fpl.state <fpl_team_id>"""
 import json
 import sys
 import urllib.request
 
-API = "https://fantasy.premierleague.com/api"
+from fpl.sources import sources
+
 
 
 def get(path):
-    req = urllib.request.Request(f"{API}/{path}", headers={"User-Agent": "Mozilla/5.0"})
+    req = urllib.request.Request(f"{sources()['game_api']}/{path}", headers={"User-Agent": "Mozilla/5.0"})
     return json.load(urllib.request.urlopen(req))
 
 
 def free_transfers(weeks, chips_by_gw):
-    """Free transfers for the next gameweek, replaying the season: 1 from GW2, +1 each week up
-    to 5; a wildcard or free hit week keeps the banked ones but doesn't add the weekly +1
-    (checked against the FPL app)."""
+    # +1 a week up to 5; a wildcard or free hit week keeps them but adds no +1
     ft = 1
     for n, row in enumerate(weeks):
         g = row["event"]
@@ -35,20 +27,16 @@ def free_transfers(weeks, chips_by_gw):
 
 
 def real_squad_gw(last_gw, active_chip):
-    """Which gameweek's picks are your real squad: a free hit squad only lasts one week,
-    so after a free hit it's the week before."""
     return last_gw - 1 if active_chip == "freehit" else last_gw
 
 
 def purchase_from_history(history, started_event, now):
-    """Price paid for a player held since you joined: his price in your first gameweek."""
     start = [r["value"] for r in history if r["round"] >= started_event]
     return start[0] if start else now
 
 
 def selling_price(cost, now):
-    """FPL selling price in tenths of £m: purchase price plus half of any rise, rounded down.
-    A fall is taken in full."""
+    # purchase price + half of any rise (rounded down); falls count in full
     return now if now <= cost else cost + (now - cost) // 2
 
 

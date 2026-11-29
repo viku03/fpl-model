@@ -1,14 +1,12 @@
 """Tests for the rules and maths the plan depends on. Run: .venv/bin/python -m pytest -q"""
-import sys
 
 import numpy as np
 import pandas as pd
 import pytest
 
-sys.argv = sys.argv[:1] + ["6", "--no-validate"]
-import model as M  # noqa: E402
-import odds  # noqa: E402
-from state import free_transfers, selling_price  # noqa: E402
+from fpl import model as M  # noqa: E402
+from fpl import odds  # noqa: E402
+from fpl.state import free_transfers, selling_price  # noqa: E402
 
 
 def weeks(*transfers, start=1):
@@ -104,9 +102,9 @@ class TestClubNames:
         current = set(M.key(pd.Series(M.team_name.values())))
         assert not current - odds_names, current - odds_names
 
-    def test_espn_names_cover_every_european_club(self):
+    def test_cup_names_cover_every_european_club(self):
         cups = pd.read_csv("data/cups.csv")
-        euro = set(cups[cups["league"].str.startswith("uefa")]["team"].replace(M.ESPN))
+        euro = set(cups[cups["comp"] == "euro"]["team"].replace(M.CUP_NAMES))
         fpl = set()
         for season in M.PAST_SEASONS:
             fpl |= set(pd.read_csv(f"data/gw_{season}.csv")["team"])
@@ -118,7 +116,7 @@ class TestClubNames:
 
 class TestSettings:
     def test_env_overrides_ids(self, monkeypatch):
-        from settings import load_config
+        from fpl.settings import load_config
         monkeypatch.setenv("FPL_ENTRY_ID", "123")
         monkeypatch.setenv("FPL_LEAGUE_ID", "456")
         cfg = load_config()

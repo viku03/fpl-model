@@ -1,9 +1,4 @@
-"""The optimisation behind planner.py, as a function so the season replay (experiments/backtest.py)
-can call exactly the same code.
-
-solve() plans every gameweek in `pred` at once: transfers, -4 hits, free transfer banking,
-starting XI, captain and chips, under the FPL rules and your own (config.json).
-"""
+"""The optimisation behind planner.py: transfers, hits, XI, captain and chips over several weeks."""
 from dataclasses import dataclass, field
 
 import pandas as pd
@@ -39,7 +34,6 @@ class Plan:
 
 
 def chip_windows(chip_rules, chips_used, g0):
-    """Chips still available: FPL's windows (GW1-19, GW20-38) minus the ones already played."""
     windows = {}
     for c in chip_rules:
         used = any(u["name"] == c["name"] and c["start_event"] <= u["gw"] <= c["stop_event"] and u["gw"] < g0
@@ -124,7 +118,7 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
         m += pulp.lpSum(f[i, g] * buy[i] for i in P) <= prev_bank + pulp.lpSum(
             (prev(i) * sell[i]) for i in P) + 200 * (1 - fh)
 
-        # lineup, captain and chip effects; the playing squad is the free hit squad when it's on
+        # lineup, captain and chips (the free hit squad plays when free hit is on)
         for i in P:
             for v in (x, bb):
                 m += v[i, g] <= s[i, g] + fh
@@ -141,24 +135,24 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
         m += pulp.lpSum(bb[i, g] for i in P) <= 4 * bbc
         m += pulp.lpSum(chip[k, g] for k in CHIPS) <= 1
 
-        # 0.01 on the XI keeps the best 11 starting even when bench boost makes the split not matter;
-        # bench_weight values bench players a little (autosubs)
+        # 1.01 keeps the best 11 starting even in a bench boost week; bench_weight is for autosubs
         week = pulp.lpSum((1.01 * x[i, g] + c[i, g] + t3[i, g] + bb[i, g] + cfg.get("bench_weight", 0.1) * s[i, g])
                           * pts(i, g) for i in P)
-        # mini-league swing: a starter's big-score chance is worth more when rivals don't own him
-        # (it moves you up) and less when most do (not owning him is the swing). Expected points
-        # themselves count the same either way. Capped at max_differentials starters owned by
-        # at most owned_by_at_most of the rivals.
+        # mini-league: reward a starter's big-score chance when rivals don't own him
         if rivals and haul is not None:
             own = lambda i: rivals["ownership"].get(i, 0.0)
             capt = lambda i: rivals["captaincy"].get(i, 0.0)
             hp = lambda i: float(haul.at[i, f"gw{g}"]) if i in haul.index else 0.0
             r = rivals["risk"] * 10
-            week += pulp.lpSum(r * hp(i) * ((1 - 2 * own(i)) * x[i, g] + (1 - 2 * capt(i)) * c[i, g]) for i in P)
+            # never penalise popular starters, or better players get benched for swing
+            week += pulp.lpSum(r * hp(i) * (max(0.0, 1 - 2 * own(i)) * x[i, g] + max(0.0, 1 - 2 * capt(i)) * c[i, g])
+                               for i in P)
+            # cap the squad, not the XI, so it never benches a better player you own
             diffs = [i for i in P if own(i) <= rivals["owned_by_at_most"] + 1e-9]
-            m += pulp.lpSum(x[i, g] for i in diffs) <= rivals["max_differentials"]
-        # transfer_cost: a small charge per free transfer used, so the plan skips moves that only
-        # gain a fraction of a point (predictions aren't that precise)
+            m += pulp.lpSum(s[i, g] for i in diffs) <= max(rivals["max_differentials"],
+                                                           sum(1 for i in owned if i in diffs))
+            m += pulp.lpSum(f[i, g] for i in diffs) <= rivals["max_differentials"]  # free hit squad too
+        # transfer_cost skips moves that gain only a fraction of a point
         obj.append(w * week - cfg["hit_cost"] * hits[g] - cfg.get("transfer_cost", 0) * used_ft[g])
 
     # chip availability and the cost of using one now instead of saving it
@@ -173,6 +167,9 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
                 obj.append(-cfg["chip_reserve_points"][k] * pulp.lpSum(chip[k, g] for g in in_win))
         if active:
             m += chip[k, g0] == (1 if k in active else 0)
+    for i in cfg.get("sell", []):  # players you want gone this week
+        if i in owned:
+            m += s[i, g0] == 0
     for i in cfg.get("keep", []):  # players you want to hold no matter what
         if i in owned:
             for g in gws:
@@ -207,7 +204,6 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
 
 
 def check_week(week, players, cfg):
-    """Problems with a planned week (empty if it follows every FPL rule and your rules)."""
     pos, club = players["pos"], players["club"]
     pl, xi = week.playing, week.xi
     problems = []

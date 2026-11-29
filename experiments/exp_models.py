@@ -1,4 +1,4 @@
-"""Other model families vs the tuned LightGBM pair."""
+"""Other model families vs the tuned LightGBM pair. Needs: pip install catboost xgboost"""
 import numpy as np
 import lightgbm as lgb
 import xgboost as xgb

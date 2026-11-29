@@ -32,10 +32,10 @@ So the model's picks score about 0.3-0.6 points more per player per week than pi
 
 ```mermaid
 flowchart LR
-    A[FPL API<br/>players, fixtures, history] --> F
-    B[football-data.co.uk<br/>bookmaker odds] --> F
-    C[ESPN<br/>European & cup fixtures] --> F
-    D[vaastav archive<br/>past seasons] --> F
+    A[Live game data<br/>players, fixtures, history] --> F
+    B[Bookmaker odds] --> F
+    C[European & cup<br/>fixtures] --> F
+    D[Past seasons] --> F
     F[Features<br/>form, xG, team strength,<br/>odds, rest days] --> M[LightGBM ensemble<br/>+ per-position calibration]
     F --> H[LightGBM<br/>P 10+ points]
     S[Your squad, bank,<br/>transfers, chips] --> P
@@ -49,13 +49,13 @@ flowchart LR
 
 ```
 python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt     # requirements-experiments.txt adds CatBoost / XGBoost for experiments/
+.venv/bin/pip install -r requirements.txt
 cp config.example.json config.json            # then set entry_id and league_id
 ```
 
 `entry_id` is the number in your FPL points page URL (`fantasy.premierleague.com/entry/<ID>/event/<GW>`), `league_id` the one in your mini-league's URL. Instead of editing the file you can set `FPL_ENTRY_ID` and `FPL_LEAGUE_ID`. `config.json` and `squad.json` are git-ignored.
 
-The first run downloads past seasons (vaastav/Fantasy-Premier-League), odds and fixtures into `data/`; see "Each new season" for the file names.
+The model also needs past-season data in `data/` and a `sources.json` saying where to download data from; neither is included in the repo.
 
 ## Weekly use
 
@@ -70,17 +70,16 @@ The plan prints and is saved to `reports/plan-GW<next gw>-<date>.md`, with the s
 
 | File | What it does |
 |---|---|
-| `refresh_data.sh` | Downloads prices, injury flags, fixtures and every player's match history from the FPL API |
-| `fetch_cups.py` | Downloads Champions League, Europa, Conference, FA Cup and League Cup matches from ESPN into `data/cups.csv` (cached; the first run takes ~11 min, weekly runs a few seconds) |
-| `odds.py` | Downloads market-average match odds (home/draw/away, over/under 2.5) from football-data.co.uk, a free site that publishes them as CSV for analysis, and converts them to expected goals for each side in `data/odds_goals.csv` |
-| `model.py` | Trains on 4 past seasons (2022-23 to 2025-26) + this season so far (finished matches only), calibrates the predictions to real points per position and predicts points per player for the next `horizon` gameweeks into `predictions.csv`. Prints walk-forward validation each run |
-| `rivals.py` | Pulls your mini-league rivals' squads and captains, the gap to first and weeks left, and sets how many differentials to allow and how much risk to take (automatic) |
-| `state.py` | Builds `squad.json` from your team ID: 15 players with selling prices, bank, free transfers, chips used |
+| `scripts/refresh_data.sh` | Downloads prices, injury flags, fixtures and every player's match history |
+| `fpl/cups.py` | Downloads European and domestic cup fixtures for English clubs into `data/cups.csv` (cached by day) |
+| `fpl/odds.py` | Downloads market-average match odds and converts them to expected goals for each side in `data/odds_goals.csv` |
+| `fpl/model.py` | Trains on 4 past seasons (2022-23 to 2025-26) + this season so far (finished matches only), calibrates the predictions to real points per position and predicts points per player for the next `horizon` gameweeks into `data/predictions.csv`. Prints walk-forward validation each run |
+| `fpl/rivals.py` | Pulls your mini-league rivals' squads and captains, the gap to first and weeks left, and sets how many differentials to allow and how much risk to take (automatic) |
+| `fpl/state.py` | Builds `squad.json` from your team ID: 15 players with selling prices, bank, free transfers, chips used |
 | `squad.json` | Your current squad. Edit by hand if needed (e.g. transfers you've made before the deadline, which FPL hides until it passes) |
 | `config.json` | Your rules and planner settings |
-| `solver.py` | The optimisation: plans the whole horizon at once (transfers, -4 hits, free transfer banking, captain, bench order, chips) and checks every plan against the rules |
-| `planner.py` | Loads your squad and predictions, calls `solver.py`, writes the report |
-| `optimise.py` | Old one-off wildcard picker (ignores your current squad) |
+| `fpl/solver.py` | The optimisation: plans the whole horizon at once (transfers, -4 hits, free transfer banking, captain, bench order, chips) and checks every plan against the rules |
+| `fpl/planner.py` | Loads your squad and predictions, calls `fpl/solver.py`, writes the report |
 
 ## What the model uses
 
@@ -99,7 +98,7 @@ The raw trees shrink towards the average (a raw 4.8 actually averaged 5.3), so t
 
 ## Mini-league differentials
 
-Your league position only moves on players you own and rivals don't. Each run, `rivals.py` reads your league (`league_id` in config.json) and the planner:
+Your league position only moves on players you own and rivals don't. Each run, `fpl/rivals.py` reads your league (`league_id` in config.json) and the planner:
 
 - counts expected points the same whoever owns a player (on average that's what moves you), but
 - gives a starter a bonus of `risk x 10 x P(10+ points) x (1 - 2 x share of rivals owning him)`: positive for players rivals don't have, negative for ones most of them do (the same for captaincy),
@@ -113,7 +112,7 @@ The big-score chance comes from a second LightGBM model trained on whether a pla
 
 - 15-man squad, 2/5/5/3, max 3 per club, valid formation, selling price = purchase + half the rise.
 - Free transfers: +1 per week, max 5, kept through a wildcard or free hit. Extra transfers cost 4 points.
-- Chips come from the FPL API: one wildcard, free hit, bench boost and triple captain for GW1-19 and a fresh set for GW20-38. Unused first-half chips are lost after GW19.
+- Chip windows come from the game data: one wildcard, free hit, bench boost and triple captain for GW1-19 and a fresh set for GW20-38. Unused first-half chips are lost after GW19.
 - `banned_teams` (Liverpool) and `min_players_from_team` (1 Man Utd) apply every week, including free hit squads.
 
 ## Settings in config.json
@@ -125,11 +124,7 @@ The big-score chance comes from a second LightGBM model trained on whether a pla
 
 ## Each new season
 
-Add the finished season to `PAST_SEASONS` and set `CURRENT_SEASON` in `model.py`, then download its two files:
-```
-curl -o data/gw_<season>.csv https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/<season>/gws/merged_gw.csv
-curl -o data/raw_<season>.csv https://raw.githubusercontent.com/vaastav/Fantasy-Premier-League/master/data/<season>/players_raw.csv
-```
+Add the finished season to `PAST_SEASONS` and set `CURRENT_SEASON` in `fpl/model.py`, and add its data files to `data/`.
 
 ## Tests and experiments
 
@@ -139,14 +134,14 @@ Tests run on every push (GitHub Actions); the 8 that need the downloaded `data/`
 .venv/bin/python test.py            # every test (~20 s), including a full planner run
 .venv/bin/python test.py --quick    # skip the full planner run
 .venv/bin/ruff check .               # lint (also runs in CI)
-PYTHONPATH=. .venv/bin/python -m experiments.exp_ideas   # re-run any experiment (features cached in data/features.pkl)
+  .venv/bin/python -m experiments.exp_ideas   # re-run any experiment (features cached in data/features.pkl)
 ```
 
 `experiments/backtest.py` replays a whole past season week by week with the planner making every decision (predictions only use what was known before each deadline) and scores it on what actually happened. That's how the planner settings in config.json were chosen:
 
 ```
-PYTHONPATH=. .venv/bin/python -m experiments.backtest preds 2025-26 2024-25   # once, ~5 min
-PYTHONPATH=. .venv/bin/python -m experiments.backtest run 2025-26,2024-25     # every setting in CONFIGS, ~15 min
+  .venv/bin/python -m experiments.backtest preds 2025-26 2024-25   # once, ~5 min
+  .venv/bin/python -m experiments.backtest run 2025-26,2024-25     # every setting in CONFIGS, ~15 min
 .venv/bin/python docs/make_charts.py                                         # rebuild docs/backtest.png
 ```
 

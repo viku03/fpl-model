@@ -1,10 +1,4 @@
-"""Download bookmaker match odds from football-data.co.uk (free CSVs published for analysis)
-and turn them into expected goals for each side, saved to data/odds_goals.csv.
-
-Each match's market-average home/draw/away and over/under 2.5 odds are de-margined into
-probabilities, then we find the home and away goal rates (independent Poisson) that best
-reproduce them.
-"""
+"""Bookmaker match odds (free public CSVs), converted to expected goals per team."""
 import urllib.request
 
 import numpy as np
@@ -12,10 +6,10 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import poisson
 
+from fpl.sources import sources
+
 SEASONS = {"2022-23": "2223", "2023-24": "2324", "2024-25": "2425", "2025-26": "2526", "2026-27": "2627"}
 CURRENT = "2026-27"
-BASE = "https://www.football-data.co.uk"
-# football-data names -> one key used for matching (see key() in model.py)
 GOALS = np.arange(11)
 
 
@@ -41,9 +35,9 @@ def main(refresh_past=False):
     for season, code in SEASONS.items():
         path = f"data/odds_{code}.csv"
         if season == CURRENT or refresh_past or not os.path.exists(path):
-            download(f"{BASE}/mmz4281/{code}/E0.csv", path)
+            download(sources()["odds_season_url"].format(code=code), path)
         frames.append(pd.read_csv(path, encoding="utf-8-sig").assign(season=season))
-    download(f"{BASE}/fixtures.csv", "data/odds_fixtures.csv")
+    download(sources()["odds_upcoming_url"], "data/odds_fixtures.csv")
     up = pd.read_csv("data/odds_fixtures.csv", encoding="utf-8-sig")
     frames.append(up[up["Div"] == "E0"].assign(season=CURRENT))
     d = pd.concat(frames, ignore_index=True).dropna(subset=["AvgH", "AvgD", "AvgA", "Avg>2.5", "Avg<2.5"])

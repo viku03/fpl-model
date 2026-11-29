@@ -1,5 +1,4 @@
-"""Load settings: your own config.json if it exists (it's git-ignored, since it holds your team ID),
-otherwise config.example.json. FPL_ENTRY_ID / FPL_LEAGUE_ID environment variables override both."""
+"""config.json if present, else config.example.json; FPL_ENTRY_ID / FPL_LEAGUE_ID override."""
 import json
 import os
 

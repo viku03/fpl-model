@@ -1,7 +1,7 @@
 """Solver tests on a small made-up league."""
 import pandas as pd
 
-from solver import check_week, solve
+from fpl.solver import check_week, solve
 
 CFG = {"banned_teams": ["LIV"], "min_players_from_team": {"MUN": 1}, "discount": 1.0, "hit_cost": 4,
        "value_of_saved_free_transfer": 0.0, "chip_reserve_points": {"wildcard": 99, "freehit": 99, "bboost": 99, "3xc": 99},
@@ -76,7 +76,7 @@ def test_never_picks_banned_club():
 
 # --- mini-league differentials --------------------------------------------------------------
 
-from rivals import risk_settings  # noqa: E402
+from fpl.rivals import risk_settings  # noqa: E402
 
 
 def test_risk_grows_when_far_behind_with_few_weeks_left():
@@ -130,3 +130,11 @@ def test_chip_never_left_to_expire():
     owned = {i: 5.0 for i in squad(players)}
     plan = solve(pred, players, owned, 0.0, 1, {"3xc": [(1, 2)]}, CFG)
     assert any(w.chip == "3xc" for w in plan.weeks)
+
+
+def test_sell_list_forces_player_out():
+    players, pred = league()
+    owned = {i: 5.0 for i in squad(players)}
+    target = next(i for i in owned if players.pos[i] == 1)
+    plan = solve(pred, players, owned, 0.0, 1, {}, dict(CFG, sell=[target]))
+    assert target not in plan.weeks[0].squad and target in plan.weeks[0].outs

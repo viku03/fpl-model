@@ -8,3 +8,11 @@ ignore = ["E731", "B023", "B008"]
 
 [tool.ruff.lint.per-file-ignores]
 "experiments/*" = ["E501", "B007"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "slow: full end-to-end runs (skip with test.py --quick)",
+    "needs_data: needs the downloaded files in data/ (skipped when missing, e.g. in CI)",
+]
+filterwarnings = ["ignore::DeprecationWarning", "ignore::FutureWarning"]

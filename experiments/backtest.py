@@ -1,14 +1,7 @@
-"""Season replay: play a past season week by week with the planner making every decision,
-scored on what actually happened. Used to choose planner settings (config.json).
+"""Replay a past season week by week with the planner and score it on actual points.
 
-    PYTHONPATH=. .venv/bin/python -m experiments.backtest preds 2025-26      # build as-of predictions (once)
-    PYTHONPATH=. .venv/bin/python -m experiments.backtest run 2025-26        # replay every config in CONFIGS
-
-Predictions for week t only use what was known before t's deadline: form up to t-1, odds only
-for matches up to t (later ones come from market ratings), a model trained on earlier seasons.
-Simplifications: no injury flags (the model only sees past minutes), selling price uses the
-match-time price, and a bench player only comes on if he played.
-"""
+    PYTHONPATH=. .venv/bin/python -m experiments.backtest preds 2025-26
+    PYTHONPATH=. .venv/bin/python -m experiments.backtest run 2025-26"""
 import json
 import pickle
 import sys
@@ -18,11 +11,10 @@ import numpy as np
 import pandas as pd
 
 ARGS = sys.argv[1:]
-sys.argv = sys.argv[:1] + ["6", "--no-validate"]
-import model as M  # noqa: E402
-from solver import chip_windows, solve  # noqa: E402
-from state import selling_price  # noqa: E402
-from settings import load_config  # noqa: E402
+from fpl import model as M  # noqa: E402
+from fpl.solver import chip_windows, solve  # noqa: E402
+from fpl.state import selling_price  # noqa: E402
+from fpl.settings import load_config  # noqa: E402
 
 SHORT = {"Liverpool": "LIV", "Man Utd": "MUN"}  # only the clubs your rules mention
 BOOT = json.load(open("data/boot.json"))
@@ -68,7 +60,6 @@ def build_preds(season, horizon=6):
 
 
 def score(week, t, actual):
-    """Actual points for a planned week: autosubs, captain/vice, chips, hits."""
     pts = lambda i: actual["pts"].get((i, t), 0)
     mins = lambda i: actual["mins"].get((i, t), 0)
     if week.chip == "bboost":
