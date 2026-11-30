@@ -273,3 +273,39 @@ def test_free_hit_squad_respects_differential_cap():
                  haul=pred * 0 + 0.05, rivals=rivals)
     w = plan.weeks[0]
     assert w.chip == "freehit" and sum(ownership.get(i, 0) <= 1 / 7 for i in w.playing) <= 2
+
+
+def _refresh_sandbox(tmp_path, fail_on):
+    import os
+    import shutil
+    (tmp_path / "scripts").mkdir()
+    (tmp_path / "data" / "es").mkdir(parents=True)
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    shutil.copy("scripts/refresh_data.sh", tmp_path / "scripts")
+    py = tmp_path / ".venv" / "bin" / "python"
+    py.write_text('#!/bin/sh\n[ "$1" = "-m" ] && echo http://x || printf "1\\n2\\n"\n')
+    curl = tmp_path / "curl"
+    curl.write_text('#!/bin/sh\nfor a; do [ "$p" = "-o" ] && out=$a; p=$a; done\n'
+                    f'case "$p" in *{fail_on}*) echo "curl: (22) error 503" >&2; exit 22;; esac\n'
+                    'echo new > "$out"\n')
+    py.chmod(0o755)
+    curl.chmod(0o755)
+    for f in ("boot.json", "es/1.json", "es/2.json"):
+        (tmp_path / "data" / f).write_text("old")
+    env = dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}")
+    return subprocess.run(["sh", "scripts/refresh_data.sh"], cwd=tmp_path, env=env, capture_output=True, text=True)
+
+
+def test_one_failed_player_does_not_stop_the_download(tmp_path):
+    """Bug: one failed request out of ~676 ended the run with 'Could not download FPL data'."""
+    r = _refresh_sandbox(tmp_path, "element-summary/2")
+    assert r.returncode == 0 and "1 player histories failed" in r.stderr
+    assert (tmp_path / "data/es/1.json").read_text() == "new\n"
+    assert (tmp_path / "data/es/2.json").read_text() == "old"
+
+
+def test_failed_main_download_says_why_and_keeps_old_data(tmp_path):
+    """Bug: a failed download gave no reason."""
+    r = _refresh_sandbox(tmp_path, "bootstrap-static")
+    assert r.returncode != 0 and "503" in r.stderr
+    assert (tmp_path / "data/boot.json").read_text() == "old"
