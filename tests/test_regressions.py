@@ -177,7 +177,7 @@ def test_team_news_times():
     assert sym == "⏳"
     late = pd.Timestamp("2026-11-06 18:00", tz="Europe/Dublin")
     sym, txt = team_news.news_state({"updated": False, "kickoff": sun}, deadline, late)
-    assert sym == "✅" and "no changes" in txt
+    assert sym == "☑️" and "assumed no change" in txt  # a guess, not confirmed news
 
 
 @pytest.mark.slow
@@ -204,6 +204,16 @@ def test_planner_runs_end_to_end():
     for made, used, avail, saved in re.findall(
             r"\*\*(\d+) transfer\(s\)\*\* · free transfers: using (\d+) of (\d+), saving (\d+)", r.stdout):
         assert int(used) + int(saved) == int(avail) and int(used) <= int(made)
+    # Bugs from the Dec audit: transfer gains counted weeks before the transfer, the free hit squad was hidden,
+    # and "next best captains" assumed the captain was the top prediction
+    for week in re.split(r"\n## GW", r.stdout)[1:]:
+        g = week.split(":")[0]
+        assert all(f == g for f in re.findall(r"  - Over GW(\d+)-", week))
+        if "Chip: **Free hit**" in week:
+            assert "### Free hit squad" in week and "**IN**" in week
+        cap = re.search(r"\*\*Captain:\*\* (.+?) \(", week)
+        nxt = re.search(r"Next best captains: (.+?) [\d.]+", week)
+        assert not (cap and nxt and cap.group(1) == nxt.group(1))
 
 
 def test_differential_cap_never_benches_a_better_owned_player():
@@ -309,3 +319,138 @@ def test_failed_main_download_says_why_and_keeps_old_data(tmp_path):
     r = _refresh_sandbox(tmp_path, "bootstrap-static")
     assert r.returncode != 0 and "503" in r.stderr
     assert (tmp_path / "data/boot.json").read_text() == "old"
+
+
+def test_suspension_zeroes_every_week_until_the_ban_ends():
+    """Bug: only "Expected back" dates were read, so a ban until 13 Dec counted for GW14 only."""
+
+    events = [{"id": g, "deadline_time": t} for g, t in
+              ((14, "2026-12-05T11:00:00Z"), (15, "2026-12-12T13:30:00Z"), (16, "2026-12-19T11:00:00Z"))]
+    els = [{"id": 1, "status": "s", "chance_of_playing_next_round": 0, "news": "Suspended until 13 Dec"}]
+    out = M.apply_availability(pd.DataFrame({14: [4.0], 15: [4.0], 16: [4.0]}, index=[1]), els, events, 14)
+    assert list(out.loc[1]) == [0, 0, 4.0]
+
+
+def test_calibration_never_stretches_top_picks():
+    """Bug: the last two bins' slope (1.23 for MID) was extrapolated, adding ~0.65 to the best players."""
+    calib = {3: (np.array([1.0, 3.0, 4.0]), np.array([1.0, 3.5, 4.8]))}  # slope 1.3 at the top
+    assert M.calibrate(calib, [5.0], [3])[0] == pytest.approx(5.8)
+
+
+def _history(minutes, start="2026-10-01"):
+    ko = pd.date_range(start, periods=len(minutes), freq="7D", tz="UTC")
+    return pd.DataFrame({"element": 1, "kickoff_time": ko.strftime("%Y-%m-%dT%H:%M:%SZ"), "minutes": minutes,
+                         **{c: 5.0 for c in M.STATS if c != "minutes"}})
+
+
+def test_injured_games_dont_count_as_benchings():
+    """Bug: 0 minutes while injured looked like being dropped, for all 6 future weeks."""
+    d = _history([90, 90, 90, 40, 0, 0])  # hurt in game 4, flagged 2 days later, still out
+    out = M.mark_injury_absences(d, [{"id": 1, "news": "Knee injury", "news_added": "2026-10-24T12:00:00Z"}])
+    assert out["minutes"].isna().tolist() == [False, False, False, True, True, True]
+
+
+def test_returned_player_keeps_later_benchings():
+    """A cleared flag dates the clearing: the injury run before it goes, benchings after it stay."""
+    d = _history([90, 0, 0, 90, 0])
+    out = M.mark_injury_absences(d, [{"id": 1, "news": "", "news_added": "2026-10-20T12:00:00Z"}])
+    assert out["minutes"].isna().tolist() == [False, True, True, False, False]
+
+
+def test_fit_player_with_old_flag_untouched():
+    d = _history([90, 90, 30, 90])
+    out = M.mark_injury_absences(d, [{"id": 1, "news": "", "news_added": "2026-09-01T12:00:00Z"}])
+    assert not out["minutes"].isna().any()
+
+
+def test_form_skips_blanked_games():
+    """With injury games blanked, a player still out keeps his last-3 form instead of having none."""
+    d = pd.DataFrame({"season": "s", "element": 1, "kickoff_time": [f"2026-01-0{i}" for i in range(1, 7)],
+                      "total_points": [3.0, 6.0, 9.0, np.nan, np.nan, np.nan],
+                      "future": [False] * 5 + [True]})
+    out, _ = M.rolling_features(d, ["season", "element"], ["total_points"], (3,))
+    assert out.loc[5, "total_points_r3"] == pytest.approx(6.0)
+    assert out.loc[4, "total_points_r3"] == pytest.approx(6.0)
+
+
+def test_rest_days_count_an_unplayed_league_game(monkeypatch):
+    """Bug: a GW13 game not yet played (Spurs v Fulham, 3 Dec) was missing, so GW14 showed 7 days' rest."""
+    monkeypatch.setattr(M, "team_name", {1: "Spurs", 2: "Fulham"})
+    monkeypatch.setattr(M, "fixtures", [{"team_h": 1, "team_a": 2, "kickoff_time": "2026-12-03T20:00:00Z"},
+                                        {"team_h": 1, "team_a": 2, "kickoff_time": "2026-12-20T15:00:00Z"}])
+    d = pd.DataFrame({"season": "x", "team": "Spurs", "kickoff_time": ["2026-11-29T15:00:00Z", "2026-12-06T16:30:00Z"]})
+    out, _ = M.congestion(d)
+    assert out.loc[1, "rest_days"] == pytest.approx(2.85, abs=0.01)
+    assert out.loc[1, "days_to_next"] == pytest.approx(13.94, abs=0.01)  # a game after the horizon counts too
+
+
+def test_last_season_rate_unknown_with_few_minutes(tmp_path, monkeypatch):
+    """Bug: a player with 0 minutes last season got a per-90 rate of 0 instead of 'unknown'."""
+    (tmp_path / "data").mkdir()
+    pd.DataFrame({"code": [1, 2], "minutes": [0, 900], "starts": [0, 10], "total_points": [0, 40],
+                  "expected_goal_involvements": [0, 2.0], "bps": [0, 150]}).to_csv(tmp_path / "data/raw_2025-26.csv")
+    monkeypatch.chdir(tmp_path)
+    p = M.load_prior("2026-27").set_index("code")
+    assert np.isnan(p.at[1, "prior_total_points"]) and p.at[2, "prior_total_points"] == pytest.approx(4.0)
+
+
+def test_backtest_calibration_never_sees_the_replayed_season():
+    """Bug: the backtest calibrated with seasons it then scored, which flattered every setting chosen by it."""
+    import ast
+    src = open("experiments/backtest.py").read()
+    assert "open(\"data/calibration.pkl\"" not in src
+    fn = next(n for n in ast.parse(src).body if isinstance(n, ast.FunctionDef) and n.name == "calibration_seasons")
+    ns = {"M": M}
+    exec(compile(ast.Module([fn], []), "backtest", "exec"), ns)
+    for s in ("2024-25", "2025-26"):
+        assert s not in ns["calibration_seasons"](s) and ns["calibration_seasons"](s)
+
+
+@pytest.mark.needs_data
+def test_cup_download_gives_up_and_keeps_cached_days(tmp_path, monkeypatch):
+    """Bug: a throttled cup feed hung the weekly run for 10+ minutes; a failed day was dropped entirely."""
+    from fpl import cups
+    monkeypatch.setattr(cups, "CACHE", str(tmp_path))
+    day = cups.today
+    cached = tmp_path / f"cl_{day:%Y%m%d}.json"
+    cached.write_text("[]")
+    monkeypatch.setattr(cups, "STARTED", 0)  # budget long gone
+    calls = []
+    monkeypatch.setattr(cups.urllib.request, "urlopen", lambda *a, **k: calls.append(1) or 1 / 0)
+    assert cups.fetch("cl", day) == str(cached) and not calls
+    assert cups.fetch("el", day) is None and not calls  # nothing cached: skipped, not retried for minutes
+
+
+def test_snapshot_saves_only_changes(tmp_path):
+    # FPL keeps no flag/price history: the snapshot must record each change once, with its time
+    from fpl import snapshot as S
+    el = lambda **k: dict(dict(id=1, web_name="A", status="a", news="", now_cost=50, penalties_order=None), **k)
+    boot = {"events": [{"id": 14, "is_next": True}], "elements": [el(), el(id=2, web_name="B")]}
+    assert S.save_players(boot, "t1", tmp_path) == 2
+    assert S.save_players(boot, "t2", tmp_path) == 0  # nothing changed
+    boot["elements"][0] = el(status="d", news="Knock - 75% chance of playing", penalties_order=1)
+    assert S.save_players(boot, "t3", tmp_path) == 1
+    import csv
+    rows = list(csv.DictReader(open(tmp_path / "players.csv")))
+    assert [(r["seen"], r["id"], r["status"]) for r in rows] == [("t1", "1", "a"), ("t1", "2", "a"), ("t3", "1", "d")]
+    assert rows[-1]["penalties_order"] == "1" and rows[-1]["event"] == "14"
+    assert S.save_setpieces({"teams": [1]}, "t1", tmp_path) and not S.save_setpieces({"teams": [1]}, "t2", tmp_path)
+
+
+def test_crowd_features_scale_free_and_known_at_deadline():
+    # Friday's part-way transfer counts must look like final ones (shares), and every future week must use the
+    # next deadline's numbers, not a later week's
+    import pandas as pd
+    from fpl import model as M
+    rows = []
+    for gw, fut in ((13, False), (14, True), (15, True)):
+        for el, tin, tout in ((1, 900, 100), (2, 100, 900)):
+            k = 1 if gw == 13 else (0.3 if gw == 14 else 7)  # gw14: 30% of a round's transfers so far
+            rows.append(dict(season="s", element=el, GW=gw, kickoff_time=f"2026-12-{gw:02d}", future=fut,
+                             transfers_in=tin * k, transfers_out=tout * k, transfers_balance=(tin - tout) * k,
+                             selected=50 if el == 1 else 10))
+    d, f = M.crowd_features(pd.DataFrame(rows))
+    a = d.set_index(["element", "GW"])
+    assert abs(a.loc[(1, 13), "crowd_net"] - a.loc[(1, 14), "crowd_net"]) < 1e-9  # same share, different counts
+    assert (a.loc[(1, 15), M.CROWD] == a.loc[(1, 14), M.CROWD]).all()  # GW15 uses the GW14 (next deadline) values
+    assert a.loc[(1, 13), "crowd_own"] > a.loc[(2, 13), "crowd_own"]

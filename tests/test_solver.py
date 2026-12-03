@@ -138,3 +138,49 @@ def test_sell_list_forces_player_out():
     target = next(i for i in owned if players.pos[i] == 1)
     plan = solve(pred, players, owned, 0.0, 1, {}, dict(CFG, sell=[target]))
     assert target not in plan.weeks[0].squad and target in plan.weeks[0].outs
+
+
+def test_time_limit_is_not_reported_as_optimal(monkeypatch):
+    """Bug: pulp says "Optimal" when CBC stops at the time limit with an unproven answer."""
+    import pulp
+    real = pulp.LpProblem.solve
+
+    def stopped_early(self, solver=None, **kw):
+        out = real(self, solver, **kw)
+        self.sol_status = pulp.LpSolutionIntegerFeasible
+        return out
+    monkeypatch.setattr(pulp.LpProblem, "solve", stopped_early)
+    players, pred = league()
+    plan = solve(pred, players, {i: 5.0 for i in squad(players)}, 0.0, 1, {}, CFG)
+    assert plan.status != "Optimal" and "time limit" in plan.status.lower()
+
+
+def test_small_problem_is_proven_optimal():
+    players, pred = league()
+    plan = solve(pred, players, {i: 5.0 for i in squad(players)}, 0.0, 1, {}, CFG)
+    assert plan.status == "Optimal"
+
+
+def test_triple_captain_waits_for_the_better_week():
+    """Bug: discounting made a 5.4 captain in week 1 beat a 7.0 captain in week 4."""
+    players, pred = league()
+    owned = {i: 5.0 for i in squad(players)}
+    star = next(i for i in owned if players.pos[i] == 3)
+    pred = pd.DataFrame(3.0, index=players.index, columns=[f"gw{g}" for g in range(1, 5)])
+    pred.loc[star] = [5.4, 3.0, 3.0, 7.0]
+    cfg = dict(CFG, discount=0.9, chip_discount=False, chip_reserve_points=dict(CFG["chip_reserve_points"], **{"3xc": 0}))
+    plan = solve(pred, players, owned, 0.0, 1, {"3xc": [(1, 10)]}, cfg)
+    assert [w.chip for w in plan.weeks] == [None, None, None, "3xc"]
+
+
+def test_free_hit_used_before_it_expires_even_with_rivals_bonus():
+    """Bug: the rivals bonus made a free hit look worse than keeping 6 differentials, so it expired unused."""
+    players, pred, owned, haul, rivals = diff_setup(cap=2)
+    ownership = {i: 0.0 for i in owned}  # rivals own none of my squad: every owned player is a differential
+    for i in players.index:
+        if i not in owned:
+            ownership[i] = 1.0
+    rivals = dict(rivals, ownership=ownership)
+    haul = haul * 0 + 0.3
+    plan = solve(pred, players, owned, 0.0, 1, {"freehit": [(1, 2)]}, CFG, haul=haul, rivals=rivals)
+    assert any(w.chip == "freehit" for w in plan.weeks)

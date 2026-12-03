@@ -52,7 +52,8 @@ POS_NAME = "GKP DEF MID FWD".split()
 CHIP_NAME = {"wildcard": "Wildcard", "freehit": "Free hit", "bboost": "Bench boost", "3xc": "Triple captain"}
 pos, club, buy = players["pos"], players["club"], players["price"]
 pts = lambda i, g: float(pred.at[i, f"gw{g}"]) if i in pred.index else 0.0
-horizon_pts = lambda i: sum(pts(i, g) for g in GWS)
+# from the transfer's week to the end: weeks before he arrives don't count (a GW16 buy showed -1.2 from GW14-15)
+horizon_pts = lambda i, frm: sum(pts(i, g) for g in GWS if g >= frm)
 name = lambda i: els[i]["web_name"]
 try:
     detail = pd.read_csv("data/predictions_detail.csv").groupby(["element", "GW"]).first()
@@ -155,8 +156,14 @@ for w in plan.weeks:
         lines += ["### Transfers", ""]
         for o, n in zip(sorted(w.outs, key=lambda i: pos[i]), sorted(w.ins, key=lambda i: pos[i]), strict=False):
             lines += [f"- **OUT** {why(o, g)}", f"- **IN** {why(n, g)}",
-                      f"  - Over GW{GWS[0]}-{GWS[-1]}: {horizon_pts(n):.1f} vs {horizon_pts(o):.1f} predicted pts "
-                      f"({horizon_pts(n) - horizon_pts(o):+.1f})", ""]
+                      f"  - Over GW{g}-{GWS[-1]}: {horizon_pts(n, g):.1f} vs {horizon_pts(o, g):.1f} predicted pts "
+                      f"({horizon_pts(n, g) - horizon_pts(o, g):+.1f})", ""]
+    elif w.chip == "freehit":
+        fh_in = sorted(set(w.playing) - set(w.squad), key=lambda i: pos[i])
+        fh_out = sorted(set(w.squad) - set(w.playing), key=lambda i: pos[i])
+        lines += ["### Free hit squad (this week only, your squad comes back next week)", ""]
+        lines += [f"- **OUT** {name(o)} ({club[o]}) · **IN** {why(n, g)}" for o, n in zip(fh_out, fh_in, strict=False)]
+        lines += [""]
     else:
         lines += ["No transfers: none of the options gain enough to beat saving the transfer.", ""]
 
@@ -179,8 +186,12 @@ for w in plan.weeks:
         lines.append(f"| {POS_NAME[pos[i] - 1]} | {name(i)}{tag} | {club[i]} | {opp} | {pts(i, g):.1f} |")
     lines += ["", "Bench (in order): " + ", ".join(f"{name(i)} {pts(i, g):.1f}" for i in w.bench), "",
               f"**Captain:** {why(w.captain, g)}", ""]
+    top = [i for i in sorted(w.xi, key=lambda i: -pts(i, g)) if i != w.captain][:2]
+    if top and pts(top[0], g) > pts(w.captain, g):
+        lines += [f"{name(w.captain)} is captained over {name(top[0])} ({pts(top[0], g):.1f}, higher prediction) "
+                  "because fewer rivals own or captain him, so his big-score chance gains you ground "
+                  "(mini-league setting).", ""]
     if g == g0:
-        top = sorted(w.xi, key=lambda i: -pts(i, g))[1:3]
         lines += ["Next best captains: " + ", ".join(f"{name(i)} {pts(i, g):.1f}" for i in top), "",
                   "### Why each starter", ""]
         lines += [f"- {why(i, g)}" for i in sorted(w.xi, key=lambda i: (pos[i], -pts(i, g)))] + [""]
@@ -188,7 +199,8 @@ for w in plan.weeks:
 total = sum(w.points for w in plan.weeks)
 lines += [f"**Total predicted over GW{GWS[0]}-{GWS[-1]}: {total:.1f}**", "",
           "Chips not used in this plan are being saved: the planner only uses one early when it beats the "
-          "`chip_reserve_points` in config.json, and that bar drops to 0 as GW19 gets close."]
+          "`chip_reserve_points` in config.json. Once a chip's last week is inside the plan, that bar is 0 and "
+          "the chip goes in the week where it gains most."]
 report = "\n".join(lines)
 # tests set FPL_REPORT_DIR so they never overwrite your report
 out = os.path.join(os.environ.get("FPL_REPORT_DIR", "reports"), f"plan-GW{g0}-{pd.Timestamp.now():%Y-%m-%d}.md")

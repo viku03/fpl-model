@@ -136,8 +136,11 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
         m += pulp.lpSum(chip[k, g] for k in CHIPS) <= 1
 
         # 1.01 keeps the best 11 starting even in a bench boost week; bench_weight is for autosubs
-        week = pulp.lpSum((1.01 * x[i, g] + c[i, g] + t3[i, g] + bb[i, g] + cfg.get("bench_weight", 0.1) * s[i, g])
-                          * pts(i, g) for i in P)
+        week = pulp.lpSum((1.01 * x[i, g] + c[i, g] + cfg.get("bench_weight", 0.1) * s[i, g]) * pts(i, g) for i in P)
+        # chip_discount False: chip extras undiscounted, so a 5.4 captain now doesn't beat a 7.0 one in week 4
+        chip_extra = pulp.lpSum((t3[i, g] + bb[i, g]) * pts(i, g) for i in P)
+        cw = w if cfg.get("chip_discount", True) else 1.0
+        kw = w if cfg.get("cost_discount", False) else 1.0
         # mini-league: reward a starter's big-score chance when rivals don't own him
         if rivals and haul is not None:
             own = lambda i: rivals["ownership"].get(i, 0.0)
@@ -153,7 +156,8 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
                                                            sum(1 for i in owned if i in diffs))
             m += pulp.lpSum(f[i, g] for i in diffs) <= rivals["max_differentials"]  # free hit squad too
         # transfer_cost skips moves that gain only a fraction of a point
-        obj.append(w * week - cfg["hit_cost"] * hits[g] - cfg.get("transfer_cost", 0) * used_ft[g])
+        # cost_discount True: hits and transfer costs discounted like the points they buy
+        obj.append(w * week + cw * chip_extra - kw * (cfg["hit_cost"] * hits[g] + cfg.get("transfer_cost", 0) * used_ft[g]))
 
     # chip availability and the cost of using one now instead of saving it
     for k in CHIPS:
@@ -162,9 +166,15 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
                 m += chip[k, g] == 0
         for a, b in windows.get(k, []):
             in_win = [g for g in gws if a <= g <= b]
-            m += pulp.lpSum(chip[k, g] for g in in_win) <= 1
             if b > gws[-1]:  # the window outlasts the plan, so saving the chip still has value
+                m += pulp.lpSum(chip[k, g] for g in in_win) <= 1
                 obj.append(-cfg["chip_reserve_points"][k] * pulp.lpSum(chip[k, g] for g in in_win))
+            elif [g for g in in_win if not (active and g == g0 and k not in active)]:
+                # it expires inside the plan: an unused chip is worth nothing, so play it in its best week
+                # (the rivals bonus once made a free hit look worse than keeping 6 differentials, so it vanished)
+                m += pulp.lpSum(chip[k, g] for g in in_win) == 1
+            else:
+                m += pulp.lpSum(chip[k, g] for g in in_win) <= 1
         if active:
             m += chip[k, g0] == (1 if k in active else 0)
     for i in cfg.get("sell", []):  # players you want gone this week
@@ -177,11 +187,14 @@ def solve(pred, players, owned, bank0, ft0, windows, cfg, active=(), time_limit=
     if active & {"wildcard", "freehit"}:  # chip already played and squad built for this week
         for i in P:
             m += tin[i, g0] == 0
-    obj.append(cfg["value_of_saved_free_transfer"] * ft[gws[-1] + 1])
+    end_w = cfg["discount"] ** len(gws) if cfg.get("cost_discount", False) else 1.0
+    obj.append(end_w * cfg["value_of_saved_free_transfer"] * ft[gws[-1] + 1])
     m += pulp.lpSum(obj)
     m.solve(pulp.PULP_CBC_CMD(msg=0, timeLimit=time_limit or cfg["solver_seconds"]))
 
-    plan = Plan(pulp.LpStatus[m.status])
+    # pulp says "Optimal" even when CBC hit the time limit; sol_status tells them apart
+    proven = m.status == pulp.LpStatusOptimal and m.sol_status == pulp.LpSolutionOptimal
+    plan = Plan("Optimal" if proven else pulp.LpStatus[m.status] if m.status != 1 else "Time limit (best found, not proven)")
     v = lambda var: (var.value() or 0) > 0.5
     for g in gws:
         chips_on = [k for k in CHIPS if v(chip[k, g])]

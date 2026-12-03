@@ -6,6 +6,7 @@ cd "$(dirname "$0")" || exit 1
 PY=.venv/bin/python
 
 scripts/refresh_data.sh || { echo "Could not download FPL data"; exit 1; }
+$PY -m fpl.snapshot --local || echo "Could not save the FPL snapshot"
 $PY -m fpl.cups || echo "Could not update European/cup fixtures, using the last saved ones"
 $PY -m fpl.odds || echo "Could not update bookmaker odds, using the last saved ones"
 $PY -m fpl.model "$($PY -m fpl.settings horizon)" || exit 1

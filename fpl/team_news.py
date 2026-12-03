@@ -30,7 +30,7 @@ def player_line(e, club, clubs):
     if e["status"] == "d" or (chance is not None and chance < 100):
         return f"⚠️ **{name}**: {chance}% ({news})"
     sym, txt = c.get("state", ("⏳", "waiting"))
-    if sym == "✅":
+    if sym in ("✅", "☑️"):
         return f"✅ **{name}**: no injury flag ({club}: {txt})"
     return f"{sym} **{name}**: no injury flag yet ({club}: {txt})"
 
@@ -51,7 +51,7 @@ def news_state(c, deadline, now):
     if exp is None:
         return "-", "no match"
     if now >= exp:
-        return "✅", "no changes reported since its press conference"
+        return "☑️", "assumed no change: no new flags since its usual press-conference time"
     when = f"{exp:%a %H:%M}"
     if exp > deadline:
         return "⌛", f"usually ~{when}, after the deadline, so you'll decide without it"

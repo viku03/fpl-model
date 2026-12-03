@@ -25,12 +25,29 @@ def preds_path(season):
     return f"data/backtest_{season}.pkl"
 
 
+def calibration_seasons(season):
+    # seasons whose walk-forward predictions may fit the calibration: strictly before the replayed one
+    return [s for s in M.PAST_SEASONS[1:] if s < season]
+
+
+def fit_calibration(d, feats, season):
+    """Bug fix: the backtest used data/calibration.pkl, fitted partly on the seasons it then scored."""
+    hist = d[~d["future"] & d["total_points"].notna()]
+    oof = []
+    for p in calibration_seasons(season):
+        te = hist[hist.season == p]
+        model = M.Ensemble(hist[hist.season < p], feats)
+        oof.append(te.assign(pred=model.predict(te[feats]))[["pred", "total_points", "pos"]])
+    oof = pd.concat(oof)
+    return {k: M.smooth_calibration(g.pred, g.total_points) for k, g in oof.groupby("pos")}
+
+
 def build_preds(season, horizon=6):
     d, feats, _ = pickle.load(open("data/features.pkl", "rb"))
     feats = [c for c in d.columns if c in set(feats)]
     train = d[(d.season < season) & ~d["future"] & d["total_points"].notna()]
     model = M.Ensemble(train, feats)
-    calib = pickle.load(open("data/calibration.pkl", "rb"))
+    calib = fit_calibration(d, feats, season)
     raw = M.load_past(season)
     odds = pd.read_csv("data/odds_goals.csv")
     home = raw[raw.was_home.astype(bool)]
@@ -136,6 +153,9 @@ CONFIGS = {
     "chips held hard": {"chip_reserve_points": {"wildcard": 20, "freehit": 20, "bboost": 12, "3xc": 15}},
     "no discount": {"discount": 1.0},
     "form baseline": {"use_form": True},
+    "chips undiscounted": {"chip_discount": False},
+    "costs discounted": {"cost_discount": True},
+    "both": {"chip_discount": False, "cost_discount": True},
 }
 
 if __name__ == "__main__":

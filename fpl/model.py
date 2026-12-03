@@ -51,7 +51,8 @@ def load_prior(season):
         if c not in r:  # older files lack some columns (e.g. 2021-22 has no starts or xGI)
             out[f"prior_{c}"] = np.nan
         else:
-            out[f"prior_{c}"] = r[c] / 38 if c in ("minutes", "starts") else r[c] / nineties
+            # under 3 full games, a per-90 rate is noise (0 minutes gave a rate of exactly 0): unknown instead
+            out[f"prior_{c}"] = r[c] / 38 if c in ("minutes", "starts") else (r[c] / nineties).where(r["minutes"] >= 270)
     out["prior_minutes_total"] = r["minutes"]
     return out
 
@@ -74,6 +75,46 @@ def load_past(season):
     return d.merge(code, left_on="element", right_on="id", how="left").drop(columns="id")
 
 
+def mark_injury_absences(d, elements, days=3):
+    """Blank out games a player missed (or left early) because of his latest injury/ban flag.
+
+    Without this, 0 minutes while injured reads exactly like being dropped, and the averages carry it into
+    every future week (a returning player looked benched for 6 weeks; Vuskovic's 43 injured minutes did too).
+    FPL only keeps the latest flag time (news_added; once a flag clears it's the clearing time), so only the
+    latest spell is found: the 0-minute games around it and the short game (< 60 mins) where it started."""
+    if d.empty:
+        return d
+    d = d.copy()
+    flagged = {e["id"]: pd.Timestamp(e["news_added"]) for e in elements if e.get("news_added")}
+    # a cleared flag's time is when it cleared: zeros after that are benchings, not injury
+    still = {e["id"] for e in elements if e.get("news")}
+    ko = pd.to_datetime(d["kickoff_time"], utc=True)
+    blank = pd.Series(False, index=d.index)
+    for el, rows in d.groupby("element").groups.items():
+        t = flagged.get(el)
+        if t is None:
+            continue
+        g = d.loc[rows].assign(ko=ko[rows]).sort_values("ko")
+        after = g[g.ko > t] if el in still else g.iloc[:0]
+        # games since the flag: blank the 0-minute ones until he plays again
+        for i, r in after.iterrows():
+            if r["minutes"] > 0:
+                break
+            blank[i] = True
+        # before the flag (it may be an update to an older injury): the 0-minute run back to the game he
+        # got hurt in, which counts only if he left it early
+        for k, (i, r) in enumerate(g[g.ko <= t][::-1].iterrows()):
+            if r["minutes"] == 0:
+                blank[i] = True
+            elif r["minutes"] < 60 and (k > 0 or (el in still and r["ko"] > t - pd.Timedelta(days=days))):
+                blank[i] = True
+                break
+            else:
+                break
+    d.loc[blank, STATS] = np.nan
+    return d
+
+
 def load_current():
     rows = []
     els = {e["id"]: e for e in boot["elements"]}
@@ -89,7 +130,7 @@ def load_current():
             h.update(name=e["web_name"], pos=e["element_type"], team=team_name[played_for], code=e["code"],
                      opp=team_name[h["opponent_team"]], GW=h["round"])
             rows.append(h)
-    d = pd.DataFrame(rows)
+    d = mark_injury_absences(pd.DataFrame(rows), boot["elements"])
     d["season"] = CURRENT_SEASON
     # upcoming fixtures, to be predicted
     fut = []
@@ -102,21 +143,29 @@ def load_current():
                     fut.append(dict(element=e["id"], code=e["code"], name=e["web_name"], pos=e["element_type"],
                                     team=team_name[f[side]], opp=team_name[f[other]], GW=f["event"],
                                     fixture=f["id"], was_home=home, kickoff_time=f["kickoff_time"],
-                                    value=e["now_cost"], season=CURRENT_SEASON, future=True))
+                                    value=e["now_cost"], season=CURRENT_SEASON, future=True,
+                                    # transfers so far before the next deadline (crowd_features uses shares, so
+                                    # a part-way count on a Friday is on the same scale as a final one)
+                                    transfers_in=e.get("transfers_in_event"), transfers_out=e.get("transfers_out_event"),
+                                    transfers_balance=(e.get("transfers_in_event") or 0)
+                                    - (e.get("transfers_out_event") or 0),
+                                    selected=float(e.get("selected_by_percent") or 0)))
     return pd.concat([d, pd.DataFrame(fut)], ignore_index=True)
 
 
 def rolling_features(d, keys, cols, windows, prefix=""):
     # only past games count; future rows all get the form as of the last real game
     real = d[~d["future"]].sort_values(keys + ["kickoff_time"])
-    g = real.groupby(keys)
     out = {}
     for c in cols:
+        # blanked games (injury absences, unknown xG) are skipped: "last 3" = his last 3 games with data
+        has = real[real[c].notna()]
+        gh = has.groupby(keys)
         for w in windows:
             name = f"{prefix}{c}_r{w}" if w else f"{prefix}{c}_std"
-            roll = (g[c].rolling(w, min_periods=1) if w else g[c].expanding()).mean()
-            roll = roll.reset_index(level=list(range(len(keys))), drop=True)
-            out[name] = roll
+            roll = (gh[c].rolling(w, min_periods=1) if w else gh[c].expanding()).mean()
+            roll = roll.reset_index(level=list(range(len(keys))), drop=True).reindex(real.index)
+            out[name] = roll.groupby([real[k] for k in keys]).ffill()
     after = pd.DataFrame(out, index=real.index)  # stats including this game
     before = after.groupby([real[k] for k in keys]).shift(1)  # stats before this game
     d = d.join(before)
@@ -134,14 +183,19 @@ def congestion(d):
         cups = cups[cups["team"].isin(set(pl["team"]))][["team", "kickoff_time", "comp"]]
     except FileNotFoundError:
         cups = pd.DataFrame(columns=["team", "kickoff_time", "comp"])
-    allm = pd.concat([pl[["team", "kickoff_time", "comp"]], cups], ignore_index=True)
+    # every league fixture with a time, so an unplayed one before the next gameweek (or one after the
+    # horizon) still counts for rest days (Spurs/Fulham showed 7 days' rest with a game 3 days earlier)
+    league = pd.DataFrame([dict(team=team_name[f[side]], kickoff_time=f["kickoff_time"], comp="pl_other")
+                           for f in fixtures if f.get("kickoff_time") for side in ("team_h", "team_a")],
+                          columns=["team", "kickoff_time", "comp"])
+    allm = pd.concat([pl[["team", "kickoff_time", "comp"]], cups, league], ignore_index=True)
     allm["t"] = pd.to_datetime(allm["kickoff_time"], utc=True, format="ISO8601")
     allm = allm.drop_duplicates(["team", "t"]).sort_values(["team", "t"])
     feats = []
     for team, grp in allm.groupby("team"):
         t = grp["t"].values
         is_euro = (grp["comp"] == "euro").values
-        is_cup = (grp["comp"] != "pl").values
+        is_cup = (~grp["comp"].isin(["pl", "pl_other"])).values
         for i in np.where(grp["comp"].values == "pl")[0]:
             day = np.timedelta64(1, "D")
             prev = (t[i] - t[i - 1]) / day if i > 0 else np.nan
@@ -266,7 +320,36 @@ def add_features(d, odds=None):
     feats += cf
     d, odf = odds_features(d, odds)
     feats += odf
+    d, crf = crowd_features(d)
+    feats += crf
     return d, feats
+
+
+CROWD = ["crowd_net", "crowd_in", "crowd_out", "crowd_own", "crowd_net_r3"]
+
+
+def crowd_features(d):
+    """What managers did before each deadline: each player's share of all transfers in / out / net that round, and
+    his ownership. It picks up leaks, press conferences and injury rumours the stats can't see (+3 best-XI pts/week
+    on 2024-26, better on GW1-13 of 2026-27 too: experiments/exp_crowd.py). Played rows use their own round's
+    numbers (known at that deadline); every future row gets the latest known, i.e. the next deadline's so far."""
+    for c in ("transfers_balance", "transfers_in", "transfers_out", "selected"):
+        d[c] = pd.to_numeric(d[c], errors="coerce") if c in d else np.nan
+    g = d.groupby(["season", "GW"])
+    allin = g["transfers_in"].transform("sum").clip(lower=1) / 100
+    d["crowd_net"] = d["transfers_balance"] / allin * 100
+    d["crowd_in"] = d["transfers_in"] / allin * 100
+    d["crowd_out"] = d["transfers_out"] / allin * 100
+    d["crowd_own"] = d["selected"] / (g["selected"].transform("sum").clip(lower=1) / 15) * 100
+    order = d.sort_values(["season", "element", "kickoff_time"]).index
+    s = d.loc[order]
+    d.loc[order, "crowd_net_r3"] = s.groupby(["season", "element"])["crowd_net"].transform(
+        lambda x: x.rolling(3, min_periods=1).mean()).values
+    fut = d["future"]
+    if fut.any():  # all future weeks: the values at the first one (the next deadline)
+        first = d[fut].sort_values("kickoff_time").groupby(["season", "element"])[CROWD].first()
+        d.loc[fut, CROWD] = first.reindex(pd.MultiIndex.from_frame(d.loc[fut, ["season", "element"]])).values
+    return d, CROWD
 
 
 # tuned on 2024-25, confirmed on 2025-26 (experiments/exp_tune.py): small, regularised trees
@@ -323,7 +406,8 @@ def calibrate(calib, pred, pos):
         sel = pos == k
         p = pred[sel]
         r = np.interp(p, x, y)
-        slope = (y[-1] - y[-2]) / max(x[-1] - x[-2], 1e-6)
+        # above the last bin there's no data: never stretch beyond 1 point per raw point (MID was 1.23)
+        slope = min((y[-1] - y[-2]) / max(x[-1] - x[-2], 1e-6), 1.0)
         r = np.where(p > x[-1], y[-1] + (p - x[-1]) * slope, r)
         out[sel] = np.maximum(r, 0)
     return out
@@ -357,7 +441,8 @@ def haul_availability(haul, points, chance):
 
 
 def expected_back(news):
-    m = re.search(r"[Ee]xpected back (\d{1,2} \w{3})", news or "")
+    # first day he can play again: FPL writes "Expected back 22 Nov" or "Suspended until 13 Dec"
+    m = re.search(r"(?:[Ee]xpected back|[Ss]uspended until) (\d{1,2} \w{3})", news or "")
     if not m:
         return None
     now = datetime.now(timezone.utc)

@@ -10,3 +10,4 @@ predictions_haul.csv
 config.json
 squad.json
 sources.json
+catboost_info/
