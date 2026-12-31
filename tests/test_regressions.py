@@ -663,6 +663,7 @@ def test_broken_odds_download_keeps_the_saved_file(tmp_path, monkeypatch):
     assert "E0,E,F" in path.read_text()
 
 
+@pytest.mark.needs_data  # and sources.json, which is not in git either
 def test_cup_error_reply_keeps_the_saved_day(tmp_path, monkeypatch):
     """Bug: a reply without "events" was saved as "no matches that day" over the good copy."""
     import io
