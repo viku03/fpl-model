@@ -3,6 +3,7 @@
     PYTHONPATH=. .venv/bin/python -m experiments.backtest preds 2025-26
     PYTHONPATH=. .venv/bin/python -m experiments.backtest run 2025-26"""
 import json
+import os
 import pickle
 import sys
 from multiprocessing import Pool
@@ -22,7 +23,8 @@ BASE = load_config()
 
 
 def preds_path(season):
-    return f"data/backtest_{season}.pkl"
+    # BT_PREDS=_nocrowd compares against predictions saved from an older model
+    return f"data/backtest_{season}{os.environ.get('BT_PREDS', '')}.pkl"
 
 
 def calibration_seasons(season):
@@ -156,6 +158,10 @@ CONFIGS = {
     "chips undiscounted": {"chip_discount": False},
     "costs discounted": {"cost_discount": True},
     "both": {"chip_discount": False, "cost_discount": True},
+    "end value 3": {"end_value_weeks": 3},
+    "end value 6": {"end_value_weeks": 6},
+    "free hit bench ignored": {"free_hit_bench_slots": None},
+    "free hit bench .2": {"free_hit_bench_slots": [0.2, 0.05, 0.005, 0.005]},
 }
 
 if __name__ == "__main__":
@@ -166,7 +172,10 @@ if __name__ == "__main__":
     else:
         names = ARGS[2:] if len(ARGS) > 2 else list(CONFIGS)
         seasons = ARGS[1].split(",")
-        jobs = [(s, n, CONFIGS[n]) for s in seasons for n in names]
+        # "name*3": three repeats. One season is one draw of a path-dependent process (a slightly different choice
+        # in one week changes every week after it): the same settings scored 2301 and 2424, so compare averages
+        reps = lambda n: [f"{n.split('*')[0]}#{k}" for k in range(int(n.split("*")[1]))] if "*" in n else [n]
+        jobs = [(s, r, CONFIGS[r.split("#")[0]]) for s in seasons for n in names for r in reps(n)]
         with Pool(min(7, len(jobs))) as pool:
             for season, name, total, log in pool.imap_unordered(simulate, jobs):
                 chips = ", ".join(f"{r.chip} GW{r.gw}" for r in log.itertuples() if isinstance(r.chip, str))

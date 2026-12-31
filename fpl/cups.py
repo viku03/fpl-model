@@ -33,7 +33,8 @@ def fetch(league, day):
             break
         try:
             data = json.load(urllib.request.urlopen(req, timeout=20))
-            json.dump(data.get("events", []), open(path + ".part", "w"))
+            with open(path + ".part", "w") as f:
+                json.dump(data["events"], f)  # no "events" at all is an error reply, not a day without matches
             os.replace(path + ".part", path)  # a crash never leaves a half-written cache file
             return path
         except Exception:
@@ -59,6 +60,8 @@ def main():
             for c in comp["competitors"]:
                 rows.append(dict(date=ev["date"], comp=SRC["cup_competitions"][league], team=c["team"]["displayName"],
                                  status=ev["status"]["type"]["name"]))
+    if not rows:
+        raise SystemExit("No cup fixtures could be read, keeping the last saved ones")
     df = pd.DataFrame(rows).drop_duplicates()
     df.to_csv("data/cups.csv", index=False)
     failed = paths.count(None)

@@ -3,6 +3,7 @@
 Usage: python -m fpl.model [horizon] [--no-validate]"""
 import glob
 import json
+import os
 import re
 import sys
 from datetime import datetime, timezone
@@ -59,7 +60,7 @@ def load_prior(season):
 
 def load_past(season):
     d = pd.read_csv(f"data/gw_{season}.csv")
-    d = d[d["position"].isin(POS)].copy()
+    d = d[d["position"].isin(POS)].drop_duplicates(["element", "fixture"]).copy()  # two players were listed twice
     d["season"] = season
     d["pos"] = d["position"].map(POS)
     # opponent = the other team playing in the same fixture
@@ -111,11 +112,13 @@ def mark_injury_absences(d, elements, days=3):
                 break
             else:
                 break
+    d["team_xg_part"] = pd.to_numeric(d["expected_goals"])  # his xG still counts for his team in the match he left hurt
     d.loc[blank, STATS] = np.nan
     return d
 
 
-def load_current():
+def load_current(blank=True):
+    # blank=False keeps injury absences as the 0 minutes they were (fpl/simple.py learned from those)
     rows = []
     els = {e["id"]: e for e in boot["elements"]}
     fx = {f["id"]: f for f in fixtures}
@@ -130,7 +133,9 @@ def load_current():
             h.update(name=e["web_name"], pos=e["element_type"], team=team_name[played_for], code=e["code"],
                      opp=team_name[h["opponent_team"]], GW=h["round"])
             rows.append(h)
-    d = mark_injury_absences(pd.DataFrame(rows), boot["elements"])
+    d = pd.DataFrame(rows)
+    if blank:
+        d = mark_injury_absences(d, boot["elements"])
     d["season"] = CURRENT_SEASON
     # upcoming fixtures, to be predicted
     fut = []
@@ -304,7 +309,9 @@ def add_features(d, odds=None):
     feats += [c for c in prior.columns if c.startswith("prior_")]
 
     # team attack / defence from summed player xG per fixture (last 8 matches)
-    t = (real.groupby(["season", "fixture", "team", "opp", "kickoff_time"])["expected_goals"].sum().reset_index())
+    xg = real["team_xg_part"].fillna(real["expected_goals"]) if "team_xg_part" in real else real["expected_goals"]
+    t = (real.assign(expected_goals=xg).groupby(["season", "fixture", "team", "opp", "kickoff_time"])["expected_goals"]
+         .sum().reset_index())
     against = t.rename(columns={"team": "opp", "opp": "team", "expected_goals": "xga"})[["season", "fixture", "team", "xga"]]
     t = t.merge(against, on=["season", "fixture", "team"]).assign(future=False)
     futt = d[fut][["season", "fixture", "team", "opp", "kickoff_time"]].drop_duplicates().assign(future=True)
@@ -382,6 +389,22 @@ def train(df, feats, weight=None):
     return Ensemble(df, feats, weight)
 
 
+# the simple model's share of every prediction. In experiments/exp_blend.py 0.6-0.8 was best in each of 2024-25,
+# 2025-26 and 2026-27; shares that changed by position or by weeks ahead did no better on a season they hadn't seen
+SHARE = 0.7
+
+
+def simple_points(past, fut):
+    """The simple model's points for each upcoming match, in fut's order."""
+    from fpl import simple
+    odds = pd.read_csv("data/odds_goals.csv")
+    now = load_current(blank=False)
+    played = simple.prepare(pd.concat([past, now[now["future"] != True]], ignore_index=True), odds)  # noqa: E712
+    ask = fut[["season", "element", "code", "pos", "GW", "fixture", "kickoff_time"]].assign(
+        goals_for=fut["odds_team_goals"], goals_against=fut["odds_opp_goals"], deadline_gw=next_gw)
+    return simple.predict(played, simple.live_crowd(ask, played, boot["elements"], boot["total_players"]))
+
+
 def report(te, label):
     reg = te[te["minutes_r3"] >= 60]
     top = reg.sort_values("pred", ascending=False).groupby("GW").head(20)
@@ -413,23 +436,51 @@ def calibrate(calib, pred, pos):
     return out
 
 
-def apply_availability(out, elements, events, next_gw):
+# share of a regular starter's points to expect 2, 3, 4... weeks ahead when he's injured with no return date. In
+# GW14-18 such players played 5%, 16%, 36% and 36% of the time 2-5 weeks out (106 cases), so these are rounded up
+NO_RETURN_DATE = (0.1, 0.25, 0.4, 0.5, 0.6)
+
+
+def one_match_ban(e):
+    # on loan and barred from playing his own club: FPL marks him unavailable, but he's back for the next match
+    return e["status"] == "n" and "parent club" in (e["news"] or "")
+
+
+def double_haul(points):
+    """Chance of 10+ in a double gameweek from his total predicted points, fitted on 773 of them in 2024-26.
+    Adding up each match's own chance missed scores like 6 + 5: it said 17% for the best picks when 38% got there."""
+    return 1 / (1 + np.exp(4.83 - 0.515 * points))
+
+
+def apply_availability(out, elements, events, next_gw, fixtures=()):
     # chance of playing next week, 'expected back' dates, 0 for players who left
     out = out.copy()
     els = pd.DataFrame(elements).set_index("id").reindex(out.index)
     deadline = {e["id"]: datetime.fromisoformat(e["deadline_time"].replace("Z", "+00:00")) for e in events}
+    kickoffs = {}
+    for f in fixtures:
+        if f["event"] and f["kickoff_time"]:
+            t = datetime.fromisoformat(f["kickoff_time"].replace("Z", "+00:00"))
+            for tm in (f["team_h"], f["team_a"]):
+                kickoffs.setdefault((tm, f["event"]), []).append(t)
     chance = els["chance_of_playing_next_round"].fillna(100) / 100
     out[next_gw] *= chance
     for i, e in els.iterrows():
-        if e["status"] in ("u", "n"):
+        ban = e["status"] == "s" or one_match_ban(e)
+        if e["status"] in ("u", "n") and not ban:
             out.loc[i] = 0
-        elif e["status"] in ("i", "s", "d") and chance[i] == 0:
+        elif (e["status"] in ("i", "d") or ban) and chance[i] == 0:
             back = expected_back(e["news"])
             for g in out.columns:
-                if back is not None and deadline[g] < back:
+                games = kickoffs.get((e.get("team"), g))
+                if back is not None and ban and games:
+                    # a ban ends on a known day, often between the deadline and his match, so go by the matches.
+                    # Not for injuries: FPL keeps moving those dates (1 of 19 played on the date, 16 of 18 for bans)
+                    out.at[i, g] *= sum(t >= back for t in games) / len(games)
+                elif back is not None and deadline[g] < back:
                     out.at[i, g] = 0
-                elif back is None and g == next_gw + 1 and e["status"] == "i":
-                    out.at[i, g] *= 0.5  # injured with no return date: unlikely to be back straight away
+                elif back is None and g > next_gw and e["status"] == "i":
+                    out.at[i, g] *= NO_RETURN_DATE[min(g - next_gw, len(NO_RETURN_DATE)) - 1]
     return out
 
 
@@ -440,14 +491,20 @@ def haul_availability(haul, points, chance):
     return haul
 
 
-def expected_back(news):
+def expected_back(news, now=None):
     # first day he can play again: FPL writes "Expected back 22 Nov" or "Suspended until 13 Dec"
     m = re.search(r"(?:[Ee]xpected back|[Ss]uspended until) (\d{1,2} \w{3})", news or "")
     if not m:
         return None
-    now = datetime.now(timezone.utc)
-    d = datetime.strptime(f"{m.group(1)} {now.year}", "%d %b %Y").replace(tzinfo=timezone.utc)
-    return d.replace(year=now.year + 1) if (now - d).days > 60 else d  # "2 Jan" written in December
+    now = now or datetime.now(timezone.utc)
+    # no year is given, so take the nearest one: "2 Jan" read in December, "28 Dec" read in January
+    dates = []
+    for year in (now.year - 1, now.year, now.year + 1):
+        try:
+            dates.append(datetime.strptime(f"{m.group(1)} {year}", "%d %b %Y").replace(tzinfo=timezone.utc))
+        except ValueError:  # 29 Feb outside a leap year
+            pass
+    return min(dates, key=lambda d: abs(d - now)) if dates else None
 
 
 def main(horizon=HORIZON, validate=True):
@@ -493,21 +550,30 @@ def main(horizon=HORIZON, validate=True):
     # all seasons weighted equally (weighting this season up tested worse)
     final = train(hist, feats)
     fut = alld[alld["future"]].copy()
-    fut["pred"] = calibrate(calib, final.predict(fut[feats]), fut["pos"])
+    fut["main"] = calibrate(calib, final.predict(fut[feats]), fut["pos"])
+    fut["simple"] = simple_points(past, fut)
+    fut["pred"] = SHARE * fut["simple"] + (1 - SHARE) * fut["main"]
     # per-fixture stats the planner quotes in its report to explain each pick
-    detail = ["element", "GW", "opp", "was_home", "pred", "odds_team_goals", "odds_opp_goals", "odds_clean_sheet",
-              "minutes_r6", "starts_r6", "total_points_r6", "expected_goal_involvements_r6", "expected_goals_conceded_r6",
-              "euro_prev5", "euro_next5"]
+    detail = ["element", "GW", "opp", "was_home", "pred", "main", "simple", "odds_team_goals", "odds_opp_goals",
+              "odds_clean_sheet", "minutes_r6", "starts_r6", "total_points_r6", "expected_goal_involvements_r6",
+              "expected_goals_conceded_r6", "euro_prev5", "euro_next5"]
     fut[detail].to_csv("data/predictions_detail.csv", index=False)
     out = fut.pivot_table(index="element", columns="GW", values="pred", aggfunc="sum").reindex(columns=FUTURE_GWS).fillna(0)
 
-    out = apply_availability(out, boot["elements"], boot["events"], next_gw)
+    out = apply_availability(out, boot["elements"], boot["events"], next_gw, fixtures)
     out.columns = [f"gw{c}" for c in out.columns]
     out.to_csv("data/predictions.csv")
+    # keep every run's next-week numbers, so fpl/benchmark.py can score them once the week is played
+    os.makedirs("data/history", exist_ok=True)
+    stamp = pd.Timestamp.now(tz="UTC").strftime("%Y-%m-%dT%H%MZ")
+    saved = out.iloc[:, :1].rename(columns={out.columns[0]: "pred"})
+    parts = fut[fut["GW"] == next_gw].groupby("element")[["main", "simple"]].sum()  # before injuries, to compare the two
+    saved.join(parts).to_csv(f"data/history/pred-{out.columns[0]}-{stamp}.csv")
 
-    # chance of a big score per player per gameweek (two matches in a week: either one)
+    # chance of a big score per player per gameweek (two matches in a week: their total)
     fut["haul"] = train_haul(hist, feats).predict(fut[feats])
-    haul = fut.groupby(["element", "GW"])["haul"].apply(lambda p: 1 - np.prod(1 - p)).unstack()
+    games = fut.groupby(["element", "GW"]).agg(p=("haul", "max"), n=("haul", "size"), points=("pred", "sum"))
+    haul = games["p"].where(games["n"] == 1, double_haul(games["points"])).unstack()
     haul = haul.reindex(index=out.index, columns=FUTURE_GWS).fillna(0)
     haul.columns = out.columns
     chance = pd.DataFrame(boot["elements"]).set_index("id")["chance_of_playing_next_round"]

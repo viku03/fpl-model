@@ -14,4 +14,5 @@ $PY -m fpl.model "$($PY -m fpl.settings horizon)" || exit 1
 ENTRY=$($PY -m fpl.settings entry_id)
 if [ "$1" != "--manual" ] && [ -n "$ENTRY" ]; then $PY -m fpl.state "$ENTRY" || exit 1; fi
 $PY -m fpl.rivals || echo "Could not update rival squads, using the last saved ones"
-$PY -m fpl.planner
+$PY -m fpl.planner || { echo "The planner failed, so there is no new plan"; exit 1; }
+$PY -m fpl.benchmark || true  # ours vs FPL's own expected points, once a week has both
